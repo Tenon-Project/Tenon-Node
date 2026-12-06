@@ -80,9 +80,15 @@ CRITICAL_ACTIONS = {
 }
 
 
+def _canonical_payload_hash(payload: dict) -> str:
+    return hashlib.sha512(
+        json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+
+
 def generate_signature(token: str, action: str, payload: dict) -> dict:
     """
-    生成HMAC-SHA256签名
+    生成HMAC-SHA512签名
     :param token: 共享密钥（node_token）
     :param action: 消息动作
     :param payload: 消息载荷
@@ -90,14 +96,12 @@ def generate_signature(token: str, action: str, payload: dict) -> dict:
     """
     timestamp = str(time.time())
     nonce = secrets.token_hex(16)
-    payload_hash = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    ).hexdigest()
+    payload_hash = _canonical_payload_hash(payload)
     message = f"{action}:{timestamp}:{nonce}:{payload_hash}"
     signature = hmac.new(
         token.encode('utf-8'),
         message.encode('utf-8'),
-        hashlib.sha256
+        hashlib.sha512
     ).hexdigest()
     return {
         "timestamp": timestamp,
@@ -108,7 +112,7 @@ def generate_signature(token: str, action: str, payload: dict) -> dict:
 
 def verify_signature(token: str, action: str, payload: dict, sign_data: dict) -> bool:
     """
-    验证HMAC-SHA256签名
+    验证HMAC-SHA512签名
     :param token: 共享密钥
     :param action: 消息动作
     :param payload: 消息载荷
@@ -129,14 +133,12 @@ def verify_signature(token: str, action: str, payload: dict, sign_data: dict) ->
         if not math.isfinite(req_time) or abs(time.time() - req_time) > ALLOWED_TIME_DRIFT:
             return False
         nonce_key = f"{action}:{nonce}:{signature}"
-        payload_hash = hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
-        ).hexdigest()
+        payload_hash = _canonical_payload_hash(payload)
         message = f"{action}:{timestamp}:{nonce}:{payload_hash}"
         expected = hmac.new(
             token.encode('utf-8'),
             message.encode('utf-8'),
-            hashlib.sha256
+            hashlib.sha512
         ).hexdigest()
         if not hmac.compare_digest(expected, signature):
             return False

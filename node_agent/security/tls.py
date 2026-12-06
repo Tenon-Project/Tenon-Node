@@ -8,6 +8,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+_PQ_TLS_GROUPS = "SecP384r1MLKEM1024:X25519MLKEM768:X25519:secp384r1"
+
+
+def _configure_pq_tls_groups(context: ssl.SSLContext) -> None:
+    """在底层 OpenSSL 支持的 Python 构建上优先协商后量子混合密钥交换组。"""
+    set_groups = getattr(context, "set_groups", None)
+    if callable(set_groups):
+        try:
+            set_groups(_PQ_TLS_GROUPS)
+        except ssl.SSLError:
+            pass
+
+
 @dataclass(frozen=True)
 class NodeTlsClientConfig:
     """节点 TLS 客户端身份和信任锚配置。"""
@@ -54,7 +67,8 @@ def build_panel_ssl_context(config: dict[str, object]) -> ssl.SSLContext | None:
         return None
     ca_file = _regular_file(tls.ca_file, "tls_ca_file") if tls.ca_file else None
     context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    _configure_pq_tls_groups(context)
     context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
     has_cert = bool(tls.client_cert_file)
@@ -77,7 +91,8 @@ def build_artifact_ssl_context(config: dict[str, object]) -> ssl.SSLContext | No
         return None
     ca_file = _regular_file(tls.ca_file, "tls_ca_file") if tls.ca_file else None
     context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    _configure_pq_tls_groups(context)
     context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
     return context

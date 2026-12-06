@@ -42,7 +42,7 @@ def generate_node_signature(node_name: str, node_token: str) -> dict:
     signature = hmac.new(
         node_token.encode('utf-8'),
         message.encode('utf-8'),
-        hashlib.sha256
+        hashlib.sha512
     ).hexdigest()
     return {
         "timestamp": timestamp,
@@ -99,12 +99,41 @@ async def authenticate(session, auth_path, auth_data):
 
 def verify_password(hashed_password, password, salt):
     """
-    验证密码
+    验证密码（兼容旧 PBKDF2-HMAC-SHA256 与 Argon2id 格式）
     """
+    stored = str(hashed_password or "")
+    raw_password = str(password or "").encode("utf-8")
+    if stored.startswith("argon2id$"):
+        import re
+        from cryptography.exceptions import InvalidKey
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+
+        matched = re.fullmatch(
+            r"^argon2id\$v=(?P<version>\d+)\$m=(?P<memory>\d+),t=(?P<iterations>\d+),p=(?P<lanes>\d+)"
+            r"\$(?P<salt>[A-Za-z0-9+/=_-]+)\$(?P<digest>[A-Za-z0-9+/=_-]+)$",
+            stored,
+        )
+        if not matched or int(matched.group("version")) != 19:
+            return False
+        try:
+            s = matched.group("salt")
+            d = matched.group("digest")
+            salt_bytes = base64.urlsafe_b64decode((s + "=" * (-len(s) % 4)).encode("ascii"))
+            expected_digest = base64.urlsafe_b64decode((d + "=" * (-len(d) % 4)).encode("ascii"))
+            Argon2id(
+                salt=salt_bytes,
+                length=len(expected_digest),
+                iterations=int(matched.group("iterations")),
+                lanes=int(matched.group("lanes")),
+                memory_cost=int(matched.group("memory")),
+            ).verify(raw_password, expected_digest)
+            return True
+        except (InvalidKey, ValueError, TypeError):
+            return False
     expected = hashlib.pbkdf2_hmac(
         'sha256',
-        password.encode('utf-8'),
-        salt.encode('utf-8'),
+        raw_password,
+        str(salt or "").encode('utf-8'),
         100000
     ).hex()
-    return hmac.compare_digest(str(hashed_password), expected)
+    return hmac.compare_digest(stored, expected)

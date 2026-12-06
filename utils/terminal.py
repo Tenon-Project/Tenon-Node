@@ -1,6 +1,6 @@
 import paramiko
 from utils.logger import logger
-from utils.security import safe_join, safe_data_dir
+from utils.security import DISABLED_SSH_ALGORITHMS, safe_join, safe_data_dir
 
 
 class Terminal():
@@ -17,7 +17,13 @@ class Terminal():
 
     def start(self, hostname, port, username, password):
         try:
-            self.client.connect(hostname, port, username, password)
+            self.client.connect(
+                hostname,
+                port,
+                username,
+                password,
+                disabled_algorithms=DISABLED_SSH_ALGORITHMS,
+            )
             self.client.save_host_keys(self.__known_hosts)
             self.channel = self.client.invoke_shell()
             return self.channel

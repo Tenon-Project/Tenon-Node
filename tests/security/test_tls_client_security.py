@@ -109,7 +109,7 @@ def test_artifact_context_does_not_load_node_client_identity(tmp_path: Path) -> 
 
 
 def test_doctor_rejects_plugins_without_trusted_signing_key(tmp_path: Path) -> None:
-    """启用节点插件时自检必须要求至少一个 Ed25519 信任锚。"""
+    """启用节点插件时自检必须要求至少一个 ML-DSA-87 信任锚。"""
     config_path = tmp_path / "config.toml"
     _write_node_config(
         config_path,

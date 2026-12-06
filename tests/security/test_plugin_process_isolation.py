@@ -16,8 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from node_agent.plugins.bundle_installer import NodePluginBundleInstaller
 from node_agent.plugins.bundle_trust import canonical_bundle_signature_payload
@@ -26,11 +25,8 @@ from node_agent.protocol.parsers import parse_plugin_sync
 from utils.plugin_manager import NodePluginManager
 
 
-_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-_PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes(
-    encoding=serialization.Encoding.Raw,
-    format=serialization.PublicFormat.Raw,
-)).decode("ascii")
+_PRIVATE_KEY = MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
+_PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes_raw()).decode("ascii")
 
 
 class _Websocket:
@@ -90,10 +86,10 @@ def _signed_payload(bundle: bytes) -> dict[str, object]:
         "size_bytes": len(bundle),
         "archive_format": "tar.gz",
         "sync_request_id": "2445ac48-69e3-4aa0-8f21-6f666ec0eb99",
-        "signature_schema": "tenon.node-plugin-bundle.v1",
-        "signature_scheme": "ed25519",
+        "signature_schema": "tenon.node-plugin-bundle.v2",
+        "signature_scheme": "ml-dsa-87",
         "signing_key_id": "test-publisher",
-        "bundle_signature": base64.b64encode(bytes(64)).decode("ascii"),
+        "bundle_signature": base64.b64encode(bytes(4627)).decode("ascii"),
         "signature_issued_at": issued_at,
         "signature_expires_at": issued_at + 3600,
     }

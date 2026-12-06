@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 from types import MappingProxyType
 
-from cryptography.fernet import Fernet, InvalidToken
+from utils.crypto import NodeCryptoError, decrypt_ephemeral_token
 
 from node_agent.protocol.actions import PONG, needs_signature
 from node_agent.protocol.envelopes import InboundEnvelope
@@ -1730,17 +1730,16 @@ class NodeActionDispatcher:
         if not encrypted:
             return ""
         try:
-            import base64
-            import hashlib
-
             token = self.client.node_token().encode("utf-8")
-            key = base64.urlsafe_b64encode(hashlib.sha256(token).digest())
-            raw = Fernet(key).decrypt(str(encrypted).encode("utf-8"), ttl=45)
-            data = self.client.decode_json(raw.decode("utf-8"))
-            if data.get("expires_at", 0) and float(data["expires_at"]) < self.client.now():
-                raise ValueError("终端密码票据已过期")
+            data = decrypt_ephemeral_token(
+                token,
+                str(encrypted),
+                domain="node_terminal_credential",
+                max_age_seconds=45,
+                now=self.client.now(),
+            )
             return str(data.get("password") or "")
-        except (InvalidToken, ValueError, TypeError) as e:
+        except (NodeCryptoError, ValueError, TypeError) as e:
             logger.warning(f"终端密码票据解密失败: {e}")
             return ""
 

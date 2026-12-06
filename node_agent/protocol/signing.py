@@ -1,4 +1,4 @@
-"""HMAC-SHA256 signing and verification for critical WebSocket actions.
+"""HMAC-SHA512 signing and verification for critical WebSocket actions.
 
 Canonical source for signature policy — the action registry in
 ``actions.py`` determines which actions are critical.
@@ -46,7 +46,7 @@ def _canonical_payload_hash(payload: dict) -> str:
             return str(value)
         raise TypeError(f"unsupported signature payload type: {type(value).__name__}")
 
-    return hashlib.sha256(
+    return hashlib.sha512(
         json.dumps(
             payload,
             default=_json_default,
@@ -171,7 +171,7 @@ def generate_signature(token: str, action: str, payload: dict) -> dict[str, str]
     signature = hmac.new(
         token.encode("utf-8"),
         message.encode("utf-8"),
-        hashlib.sha256,
+        hashlib.sha512,
     ).hexdigest()
     return {"timestamp": timestamp, "nonce": nonce, "signature": signature}
 
@@ -196,7 +196,7 @@ def verify_signature(token: str, action: str, payload: dict, sign_data: dict[str
         expected = hmac.new(
             token.encode("utf-8"),
             message.encode("utf-8"),
-            hashlib.sha256,
+            hashlib.sha512,
         ).hexdigest()
         if not hmac.compare_digest(expected, signature):
             return False

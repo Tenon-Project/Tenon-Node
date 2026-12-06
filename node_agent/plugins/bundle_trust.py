@@ -1,4 +1,4 @@
-"""Panel 发布节点插件 bundle 的信任锚与 Ed25519 验签。"""
+"""Panel 发布节点插件 bundle 的信任锚与 ML-DSA-87 验签。"""
 from __future__ import annotations
 
 import base64
@@ -13,14 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 
 from node_agent.protocol.parsers import PluginSyncPayload
 from node_agent.protocol.parsers import parse_plugin_sync
 
 
-BUNDLE_SIGNATURE_SCHEMA = "tenon.node-plugin-bundle.v1"
-BUNDLE_SIGNATURE_SCHEME = "ed25519"
+BUNDLE_SIGNATURE_SCHEMA = "tenon.node-plugin-bundle.v2"
+BUNDLE_SIGNATURE_SCHEME = "ml-dsa-87"
+MLDSA87_PUBLIC_KEY_BYTES = 2592
+MLDSA87_SIGNATURE_BYTES = 4627
 MAX_SIGNATURE_LIFETIME_SECONDS = 24 * 60 * 60
 MAX_CLOCK_SKEW_SECONDS = 300
 MAX_ARCHIVE_MEMBERS = 4096
@@ -73,8 +75,8 @@ def canonical_bundle_signature_payload(payload: PluginSyncPayload) -> bytes:
 
 def trusted_signing_keys(
     config_getter: Callable[[], dict[str, object]],
-) -> dict[str, Ed25519PublicKey]:
-    """从节点配置读取并严格解析可轮换的发布公钥。"""
+) -> dict[str, MLDSA87PublicKey]:
+    """从节点配置读取并严格解析可轮换的 ML-DSA-87 发布公钥。"""
     config = config_getter() or {}
     runtime = config.get("plugin_runtime") if isinstance(config, dict) else None
     raw_keys = runtime.get("trusted_signing_keys", ()) if isinstance(runtime, Mapping) else ()
@@ -84,7 +86,7 @@ def trusted_signing_keys(
         entries = raw_keys
     else:
         raise ValueError("plugin_runtime.trusted_signing_keys 必须是字符串列表")
-    parsed: dict[str, Ed25519PublicKey] = {}
+    parsed: dict[str, MLDSA87PublicKey] = {}
     for raw_entry in entries:
         entry = str(raw_entry or "").strip()
         key_id, separator, encoded_key = entry.rpartition(":")
@@ -94,11 +96,11 @@ def trusted_signing_keys(
             public_bytes = base64.b64decode(encoded_key.encode("ascii"), validate=True)
         except (UnicodeEncodeError, ValueError) as exc:
             raise ValueError(f"节点插件发布公钥 {key_id} 不是合法 base64") from exc
-        if len(public_bytes) != 32:
+        if len(public_bytes) != MLDSA87_PUBLIC_KEY_BYTES:
             raise ValueError(f"节点插件发布公钥 {key_id} 长度非法")
         if key_id in parsed:
             raise ValueError(f"节点插件发布公钥 key id 重复: {key_id}")
-        parsed[key_id] = Ed25519PublicKey.from_public_bytes(public_bytes)
+        parsed[key_id] = MLDSA87PublicKey.from_public_bytes(public_bytes)
     if not parsed:
         raise PermissionError("节点未配置可信插件发布公钥，拒绝安装")
     return parsed
@@ -135,7 +137,7 @@ def verify_bundle_signature(
         signature = base64.b64decode(payload.bundle_signature.encode("ascii"), validate=True)
     except (UnicodeEncodeError, ValueError) as exc:
         raise ValueError("节点插件 bundle 签名不是合法 base64") from exc
-    if len(signature) != 64:
+    if len(signature) != MLDSA87_SIGNATURE_BYTES:
         raise ValueError("节点插件 bundle 签名长度非法")
     try:
         public_key.verify(signature, canonical_bundle_signature_payload(payload))

@@ -498,3 +498,16 @@ def _normalize_docker_security_opts(value: Any) -> list[str]:
     if isinstance(value, (list, tuple, set)):
         return [str(item) for item in value if str(item).strip()]
     return [str(value)]
+
+
+DISABLED_SSH_ALGORITHMS: dict[str, list[str]] = {
+    "kex": [
+        "diffie-hellman-group1-sha1",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group-exchange-sha1",
+    ],
+    "pubkeys": ["ssh-dss", "ssh-rsa"],
+    "keys": ["ssh-dss", "ssh-rsa"],
+    "macs": ["hmac-md5", "hmac-md5-96", "hmac-sha1", "hmac-sha1-96"],
+    "ciphers": ["3des-cbc", "aes128-cbc", "aes192-cbc", "aes256-cbc"],
+}

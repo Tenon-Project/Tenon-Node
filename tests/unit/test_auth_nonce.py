@@ -12,7 +12,7 @@ def test_generate_node_signature_binds_nonce():
     expected = hmac.new(
         b"token-secret",
         b"node-a:123.0:nonce-abc",
-        hashlib.sha256,
+        hashlib.sha512,
     ).hexdigest()
     assert sign == {
         "timestamp": "123.0",

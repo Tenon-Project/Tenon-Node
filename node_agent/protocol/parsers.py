@@ -536,7 +536,7 @@ def parse_plugin_sync(data: object) -> PluginSyncPayload:
         raise ValueError("插件同步签名算法标识非法")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", signing_key_id):
         raise ValueError("signing_key_id 非法")
-    if not bundle_signature or len(bundle_signature) > 256:
+    if not bundle_signature or len(bundle_signature) > 8192:
         raise ValueError("bundle_signature 非法")
     signature_issued_at = d.get("signature_issued_at")
     signature_expires_at = d.get("signature_expires_at")

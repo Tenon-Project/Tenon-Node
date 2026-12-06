@@ -16,7 +16,7 @@ from time import sleep
 import paramiko
 
 from utils.logger import logger
-from utils.security import coerce_int, safe_data_dir, safe_join
+from utils.security import DISABLED_SSH_ALGORITHMS, coerce_int, safe_data_dir, safe_join
 
 if sys.platform == "win32":
     from winpty import PTY as WinPty
@@ -92,7 +92,13 @@ class TerminalService:
             paramiko.AutoAddPolicy() if allow_unknown_host else paramiko.RejectPolicy()
         )
         try:
-            client.connect(host, port, username, password)
+            client.connect(
+                host,
+                port,
+                username,
+                password,
+                disabled_algorithms=DISABLED_SSH_ALGORITHMS,
+            )
             client.save_host_keys(str(known_hosts))
             channel = client.invoke_shell()
             return channel

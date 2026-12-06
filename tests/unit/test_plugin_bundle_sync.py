@@ -13,8 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from node_agent.plugins.bundle_installer import NodePluginBundleInstaller, NodePluginInstallResult
 from node_agent.plugins.bundle_trust import canonical_bundle_signature_payload
@@ -23,11 +22,8 @@ from node_agent.transport.action_dispatcher import NodeActionDispatcher
 from utils.plugin_manager import NodePluginManager
 
 
-_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-_PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes(
-    encoding=serialization.Encoding.Raw,
-    format=serialization.PublicFormat.Raw,
-)).decode("ascii")
+_PRIVATE_KEY = MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
+_PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes_raw()).decode("ascii")
 _CONFIG = {
     "safe": {"load_plugins": True},
     "plugin_runtime": {"trusted_signing_keys": [f"test-publisher:{_PUBLIC_KEY}"]},
@@ -93,14 +89,14 @@ def _payload(bundle: bytes, *, version: str = "1.0.0") -> dict[str, object]:
         "size_bytes": len(bundle),
         "archive_format": "tar.gz",
         "sync_request_id": "2ae19ef2-8df6-4a62-9ded-e6423cf7ed71",
-        "signature_schema": "tenon.node-plugin-bundle.v1",
-        "signature_scheme": "ed25519",
+        "signature_schema": "tenon.node-plugin-bundle.v2",
+        "signature_scheme": "ml-dsa-87",
         "signing_key_id": "test-publisher",
         "bundle_signature": "",
         "signature_issued_at": issued_at,
         "signature_expires_at": issued_at + 3600,
     }
-    parsed = parse_plugin_sync({**payload, "bundle_signature": base64.b64encode(bytes(64)).decode("ascii")})
+    parsed = parse_plugin_sync({**payload, "bundle_signature": base64.b64encode(bytes(4627)).decode("ascii")})
     payload["bundle_signature"] = base64.b64encode(
         _PRIVATE_KEY.sign(canonical_bundle_signature_payload(parsed))
     ).decode("ascii")

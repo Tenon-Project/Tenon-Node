@@ -75,7 +75,7 @@ class TestNonceReplayProtection(unittest.TestCase):
         sign = signing.generate_signature(token, action, payload)
         # 篡改签名使其无效
         bad_sign = dict(sign)
-        bad_sign["signature"] = "0" * 64
+        bad_sign["signature"] = "0" * 128
         self.assertFalse(signing.verify_signature(token, action, payload, bad_sign))
         # 原始有效签名仍应通过（nonce 未被无效签名占位）
         self.assertTrue(signing.verify_signature(token, action, payload, sign))
@@ -91,7 +91,7 @@ class TestNonceReplayProtection(unittest.TestCase):
         for bad_ts in ("nan", "NaN", "inf", "-inf"):
             nonce = "n" + bad_ts
             msg = f"{action}:{bad_ts}:{nonce}:{payload_hash}"
-            sig = hmac.new(token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+            sig = hmac.new(token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha512).hexdigest()
             self.assertFalse(
                 signing.verify_signature(
                     token,

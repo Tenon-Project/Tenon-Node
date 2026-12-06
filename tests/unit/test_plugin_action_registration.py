@@ -13,8 +13,7 @@ import uuid
 import unittest
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from node_agent.protocol.actions import (
     get_all_actions,
@@ -31,11 +30,8 @@ from node_agent.protocol.parsers import parse_plugin_sync
 
 def _sign_plugin_directory(plugin_root: Path, plugin_id: str, version: str) -> dict[str, object]:
     """为通用节点插件测试目录写入 Panel 签名元数据。"""
-    private_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    public_key = base64.b64encode(private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )).decode("ascii")
+    private_key = MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
+    public_key = base64.b64encode(private_key.public_key().public_bytes_raw()).decode("ascii")
     archive_stream = io.BytesIO()
     with tarfile.open(fileobj=archive_stream, mode="w:gz") as archive:
         for filename in ("plugin.json", "handler.py"):
@@ -54,10 +50,10 @@ def _sign_plugin_directory(plugin_root: Path, plugin_id: str, version: str) -> d
         "size_bytes": len(bundle),
         "archive_format": "tar.gz",
         "sync_request_id": str(uuid.uuid4()),
-        "signature_schema": "tenon.node-plugin-bundle.v1",
-        "signature_scheme": "ed25519",
+        "signature_schema": "tenon.node-plugin-bundle.v2",
+        "signature_scheme": "ml-dsa-87",
         "signing_key_id": "test-publisher",
-        "bundle_signature": base64.b64encode(bytes(64)).decode("ascii"),
+        "bundle_signature": base64.b64encode(bytes(4627)).decode("ascii"),
         "signature_issued_at": issued_at,
         "signature_expires_at": issued_at + 3600,
     }
