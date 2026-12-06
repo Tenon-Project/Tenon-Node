@@ -1,0 +1,13 @@
+# bullseye 已结束常规安全支持，默认基底改到 bookworm。
+ARG BASE_IMAGE=python:3.11.14-slim-bookworm
+FROM ${BASE_IMAGE}
+
+WORKDIR /app
+# 复用已有测试镜像作为基础层时，先移除旧应用文件，避免残留代码污染本次验证。
+RUN find /app -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2.2" \
+    && pip install --no-cache-dir -r requirements.txt
+COPY . .
+
+CMD ["python", "main.py"]

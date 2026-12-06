@@ -1,0 +1,177 @@
+version: 1
+mappings:
+  - test_id: tests.security.test_system_maintenance_identity
+    surfaces: [node, command]
+    entrypoints:
+      - node_agent/services/system_maintenance/service.py:_identity
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [node_system_maintenance.signed_package_operations]
+  - test_id: tests.security.test_native_process_isolation
+    surfaces: [node, plugin, process, file]
+    entrypoints:
+      - node_agent/plugins/native_process.py:LaunchRequest
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.start_process
+    attack_types: [privilege_escalation, resource_exhaustion, validation]
+    matrix_refs: [node_process.native_account_isolation]
+  - test_id: tests.security.test_gpu_health_command_security.GpuHealthCommandSecurityTest.test_absent_driver_executes_no_command_at_all
+    surfaces: [node, command]
+    entrypoints:
+      - node_agent/services/gpu_health.py:collect_gpu_health
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [node_gpu_health.closed_report]
+  - test_id: tests.security.test_gpu_health_command_security.GpuHealthCommandSecurityTest.test_every_command_is_a_fixed_argv_starting_with_nvidia_smi
+    surfaces: [node, command]
+    entrypoints:
+      - node_agent/services/gpu_health.py:_default_runner
+    attack_types: [command_injection, validation]
+    matrix_refs: [node_gpu_health.closed_report]
+  - test_id: tests.unit.test_gpu_health_action.test_collect_action_rejects_unknown_payload_fields
+    surfaces: [node, ws]
+    entrypoints:
+      - node_agent/transport/action_dispatcher.py:NodeActionDispatcher.gpu_health_collect
+    attack_types: [validation, command_injection]
+    matrix_refs: [node_gpu_health.closed_report]
+  - test_id: tests.unit.test_gpu_health_action.test_collect_action_refuses_when_safe_flag_is_disabled
+    surfaces: [node, ws]
+    entrypoints:
+      - node_agent/transport/action_dispatcher.py:NodeActionDispatcher.gpu_health_collect
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [node_gpu_health.closed_report]
+  - test_id: tests.security.test_release_build_context
+    surfaces: [node, container, file, deployment]
+    entrypoints: [.dockerignore, Dockerfile.x86, Dockerfile.loongarch]
+    attack_types: [information_disclosure, validation]
+    matrix_refs: [node_release.build_context]
+  - test_id: tests.security.test_docker_log_byte_transport
+    surfaces: [node, docker, transport]
+    entrypoints: [node_agent/services/docker.py:DockerService]
+    attack_types: [validation, information_disclosure, resource_exhaustion]
+    matrix_refs: [node_docker.byte_log_transport]
+  - test_id: tests.unit.test_plugin_bundle_sync.test_sync_rejects_unknown_publisher_before_download
+    surfaces: [plugin, node, supply_chain]
+    entrypoints:
+      - node_agent/plugins/bundle_sync.py:PluginBundleSyncService
+    attack_types: [signature_forgery, authentication_bypass]
+    matrix_refs: [plugin_node_supply_chain.ed25519_mtls]
+  - test_id: tests.unit.test_plugin_bundle_sync.test_installed_archive_tampering_is_rejected_on_reload
+    surfaces: [plugin, node, supply_chain]
+    entrypoints:
+      - node_agent/plugins/bundle_sync.py:PluginBundleSyncService
+    attack_types: [tampering]
+    matrix_refs: [plugin_node_supply_chain.ed25519_mtls]
+  - test_id: tests.security.test_tls_client_security.test_artifact_context_does_not_load_node_client_identity
+    surfaces: [node, tls, storage]
+    entrypoints:
+      - node_agent/security/tls.py:build_artifact_ssl_context
+    attack_types: [credential_leak]
+    matrix_refs: [plugin_node_supply_chain.ed25519_mtls]
+  - test_id: tests.security.test_plugin_process_isolation.test_plugin_runs_in_distinct_process_and_redacts_logs
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - node_agent/plugins/process_runtime.py:PluginProcessRuntime
+    attack_types: [sandbox_escape, sensitive_data_exposure]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_process_isolation.test_repeated_worker_crashes_trigger_quarantine
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - node_agent/plugins/process_runtime.py:PluginProcessRuntime
+    attack_types: [resource_exhaustion, availability]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.unit.test_plugin_action_registration.test_allows_multiple_system_managed_channels
+    surfaces: [plugin, node, ws]
+    entrypoints:
+      - node_agent/plugins/action_registry.py:PluginActionRegistry
+    attack_types: [validation, resource_exhaustion]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_device_access_rejects_arbitrary_paths_and_unenumerated_devices
+    surfaces: [plugin, node, device]
+    entrypoints:
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.grant_device_access
+    attack_types: [path_traversal, validation, command_injection]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_device_access_restricts_rules_to_nut_and_fails_closed_without_privilege
+    surfaces: [plugin, node, device]
+    entrypoints:
+      - node_agent/plugins/device_runtime.py:DeviceAccessManager.grant
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_device_access_rejects_cross_owner_revoke
+    surfaces: [plugin, node, device]
+    entrypoints:
+      - node_agent/plugins/device_runtime.py:DeviceAccessManager.revoke
+    attack_types: [idor, privilege_escalation]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_service_managed_rejects_unverified_tampered_system_and_symlink_binaries
+    surfaces: [plugin, node, process, supply_chain]
+    entrypoints:
+      - node_agent/plugins/service_runtime.py:VerifiedArtifactLedger.verify_executable
+    attack_types: [tampering, sandbox_escape, supply_chain]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_service_managed_blocks_shell_injection_env_escalation_and_root_user
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - node_agent/plugins/service_runtime.py:ManagedServiceSupervisor.start
+    attack_types: [command_injection, privilege_escalation]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_service_managed_prevents_killing_or_taking_over_reused_pid
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - node_agent/plugins/service_runtime.py:ManagedServiceSupervisor.recover
+    attack_types: [race_condition, privilege_escalation]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_system_power_idempotency_cancel_and_command_restriction
+    surfaces: [plugin, node, system]
+    entrypoints:
+      - node_agent/plugins/power_runtime.py:SystemPowerController.shutdown
+    attack_types: [replay, command_injection]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_system_power_send_wol_security_boundaries
+    surfaces: [plugin, node, system]
+    entrypoints:
+      - node_agent/plugins/power_runtime.py:SystemPowerController.send_wol_magic_packet
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.send_wol_magic_packet
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_power_recovery.test_restart_cancels_orphaned_timer_and_keeps_replay_terminal
+    surfaces: [plugin, node, system]
+    entrypoints:
+      - node_agent/plugins/power_runtime.py:SystemPowerController.shutdown
+    attack_types: [replay, availability]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_power_recovery.test_cancellation_before_shutdown_is_persisted_without_touching_other_timer
+    surfaces: [plugin, node, system]
+    entrypoints:
+      - node_agent/plugins/power_runtime.py:SystemPowerController.cancel_shutdown
+    attack_types: [replay, race_condition]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_unauthorized_plugin_and_wildcard_permissions_are_rejected
+    surfaces: [plugin, node]
+    entrypoints:
+      - node_agent/plugins/runtime_capabilities.py:validate_runtime_capabilities
+    attack_types: [privilege_escalation, authentication_bypass]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.security.test_plugin_runtime_capabilities_security.test_workspace_text_security_boundaries
+    surfaces: [plugin, node, file]
+    entrypoints:
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.read_text
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.write_text
+    attack_types: [path_traversal, symlink_escape, privilege_escalation, validation, resource_exhaustion]
+    matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
+  - test_id: tests.unit.test_connection_recovery.test_multi_channel_reauthenticates_before_reconnecting_with_expiring_token
+    surfaces: [node, ws]
+    entrypoints:
+      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+    attack_types: [authentication_bypass, availability]
+    matrix_refs: [node_transport.multi_channel_reconnect]
+  - test_id: tests.unit.test_connection_recovery.test_multi_channel_reconnect_delay_has_jitter
+    surfaces: [node, ws]
+    entrypoints:
+      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+    attack_types: [resource_exhaustion, availability]
+    matrix_refs: [node_transport.multi_channel_reconnect]
+  - test_id: tests.unit.test_connection_recovery.test_telemetry_waits_until_control_channel_is_ready
+    surfaces: [node, ws]
+    entrypoints:
+      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+    attack_types: [race_condition, availability]
+    matrix_refs: [node_transport.multi_channel_reconnect]

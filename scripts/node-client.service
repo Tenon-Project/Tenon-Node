@@ -1,0 +1,17 @@
+[Unit]
+Description=Tenon Node Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{INSTALL_DIR}}
+Environment=NODE_CONFIG={{CONFIG_PATH}}
+ExecStart={{VENV_PYTHON}} {{ENTRYPOINT}}
+Restart=always
+RestartSec=5
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target

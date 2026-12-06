@@ -1,0 +1,27 @@
+# 原为 python:slim-bullseye（Debian bullseye 已于 2026-08-31 结束常规支持，
+# 不再接收安全更新）；改到受支持的 bookworm。同时把 pip 自身升到已修复版本。
+ARG PYTHON_IMAGE=python:3.11.14-slim-bookworm
+FROM ${PYTHON_IMAGE}
+LABEL authors="fsj"
+
+# 设置工作目录
+WORKDIR /build
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+    && apt-get install -y --no-install-recommends binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./requirements.txt
+
+# 安装PyInstaller
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2.2" pyinstaller \
+    && python -m pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# 使用PyInstaller将Python脚本打包成可执行文件
+RUN pyinstaller --onefile node_agent/__main__.py --name main --paths /build
+
+# 将生成的可执行文件复制到 /output 目录
+RUN mkdir -p /output && cp /build/dist/main /output

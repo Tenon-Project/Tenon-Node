@@ -1,0 +1,24 @@
+# Tenon-Node 覆盖率门禁
+
+modules:
+  node_agent.config:
+    status: in_progress
+    fail_under: null
+  node_agent.protocol:
+    status: complete
+    fail_under: 80
+  node_agent.transport:
+    status: in_progress
+    fail_under: null
+  node_agent.services:
+    status: in_progress
+    fail_under: null
+  node_agent.plugins:
+    status: pending
+    fail_under: null
+  node_agent.storage:
+    status: in_progress
+    fail_under: null
+  node_agent.security:
+    status: pending
+    fail_under: null

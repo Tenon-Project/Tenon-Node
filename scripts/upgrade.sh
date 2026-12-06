@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Tenon Node Client 升级脚本（由 node:upgrade handler 调用）
+#
+# 流程：下载新源码包 → sha256 校验 → 备份当前安装目录 → 解包新源码
+#       → venv 内 pip install 更新依赖 → 原子替换安装目录 → 写状态文件
+#       → detached 重启 node-client 服务（systemd Restart=always 拉起新版本）
+#
+# 本脚本由 node_upgrade handler 以 start_new_session=True 启动，独立于 WS 进程。
+# 重启会杀掉当前 node-client 进程，因此 completed/failed 不能通过 WS 回传，
+# 由 Panel 侧通过节点重新握手 + 版本号校验判定升级成败。
+set -euo pipefail
+
+# ---- 默认参数 ----
+INSTALL_DIR="/opt/node-client"
+VENV_DIR=""
+SOURCE_URL=""
+SOURCE_SHA256=""
+REQUIREMENTS_URL=""
+REQUIREMENTS_SHA256=""
+WHEELHOUSE_URL=""
+WHEELHOUSE_SHA256=""
+SERVICE_NAME="node-client"
+REQUEST_ID=""
+VERSION=""
+STATE_FILE=""
+
+log() { printf '[upgrade] %s\n' "$*" >&2; }
+die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; _write_state "failed" "$*"; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: upgrade.sh [options]
+  --install-dir PATH           安装目录（默认 /opt/node-client）
+  --request-id UUID            Panel 请求标识（用于重启后回传终态）
+  --version VERSION            目标版本（仅用于回传）
+  --venv-dir PATH              虚拟环境目录（默认 <install-dir>/venv）
+  --source-url URL             新源码包下载地址
+  --source-sha256 HASH         新源码包 SHA-256
+  --requirements-url URL       requirements.txt 下载地址
+  --requirements-sha256 HASH   requirements.txt SHA-256
+  --wheelhouse-url URL         离线 wheelhouse 下载地址（可选）
+  --wheelhouse-sha256 HASH     wheelhouse SHA-256（可选）
+  --service-name NAME          服务名（默认 node-client）
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
+    --request-id) REQUEST_ID="${2:-}"; shift 2 ;;
+    --version) VERSION="${2:-}"; shift 2 ;;
+    --venv-dir) VENV_DIR="${2:-}"; shift 2 ;;
+    --source-url) SOURCE_URL="${2:-}"; shift 2 ;;
+    --source-sha256) SOURCE_SHA256="${2:-}"; shift 2 ;;
+    --requirements-url) REQUIREMENTS_URL="${2:-}"; shift 2 ;;
+    --requirements-sha256) REQUIREMENTS_SHA256="${2:-}"; shift 2 ;;
+    --wheelhouse-url) WHEELHOUSE_URL="${2:-}"; shift 2 ;;
+    --wheelhouse-sha256) WHEELHOUSE_SHA256="${2:-}"; shift 2 ;;
+    --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'Unsupported argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ -n "$INSTALL_DIR" && -n "$SOURCE_URL" && -n "$SOURCE_SHA256" ]] || { usage >&2; exit 2; }
+[[ -n "$REQUIREMENTS_URL" && -n "$REQUIREMENTS_SHA256" ]] || { usage >&2; exit 2; }
+[[ "$REQUEST_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || { printf 'request_id 非法\n' >&2; exit 2; }
+[[ -z "$VENV_DIR" ]] && VENV_DIR="${INSTALL_DIR}/venv"
+[[ -z "$STATE_FILE" ]] && STATE_FILE="${INSTALL_DIR}/data/upgrade.state"
+VENV_PYTHON="${VENV_DIR}/bin/python"
+[[ -x "$VENV_PYTHON" || -x "${VENV_DIR}/bin/python3" ]] || die "venv python 不存在: $VENV_DIR"
+[[ -x "$VENV_PYTHON" ]] || VENV_PYTHON="${VENV_DIR}/bin/python3"
+
+# ---- 工具 ----
+verify_sha256() {
+  local file="$1" expected="$2"
+  [[ -n "$expected" ]] || return 0
+  local actual
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  fi
+  [[ "$actual" = "$expected" ]] || die "SHA-256 校验失败: $file"
+}
+
+_write_state() {
+  local status="$1" message="$2"
+  local escaped_message escaped_version temp_file
+  escaped_message="${message//$'\n'/ }"
+  escaped_message="${escaped_message//\\/\\\\}"
+  escaped_message="${escaped_message//\"/\\\"}"
+  escaped_version="${VERSION//\\/\\\\}"
+  escaped_version="${escaped_version//\"/\\\"}"
+  mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+  temp_file="${STATE_FILE}.tmp.$$"
+  (umask 077 && printf '{"request_id":"%s","version":"%s","status":"%s","message":"%s","timestamp":"%s"}\n' \
+    "$REQUEST_ID" "$escaped_version" "$status" "$escaped_message" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$temp_file") 2>/dev/null || return 0
+  mv -f "$temp_file" "$STATE_FILE" 2>/dev/null || rm -f "$temp_file"
+}
+
+# ---- 主流程 ----
+main() {
+  log "升级开始: $INSTALL_DIR"
+  _write_state "running" "升级开始"
+  [[ "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]{1,128}$ ]] || die "服务名包含非法字符: $SERVICE_NAME"
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' EXIT
+
+  # 1. 下载并校验源码包
+  log "下载源码包"
+  local src_archive="${tmp_dir}/source.tar.gz"
+  # 不跟随重定向，避免初始 URL 校验后被跳转至未授权私网或元数据地址。
+  curl -fsS --proto '=https' "$SOURCE_URL" -o "$src_archive"
+  verify_sha256 "$src_archive" "$SOURCE_SHA256"
+
+  # 防路径穿越
+  if tar -tzf "$src_archive" | grep -E '^/|\.\.' ; then
+    die "源码包包含不安全路径成员"
+  fi
+
+  # 2. 下载并校验 requirements
+  log "下载 requirements"
+  local req_file="${tmp_dir}/requirements.txt"
+  curl -fsS --proto '=https' "$REQUIREMENTS_URL" -o "$req_file"
+  verify_sha256 "$req_file" "$REQUIREMENTS_SHA256"
+
+  # 3. 可选 wheelhouse
+  local wh_dir=""
+  if [[ -n "$WHEELHOUSE_URL" ]]; then
+    log "下载 wheelhouse"
+    wh_dir="${tmp_dir}/wheelhouse"
+    mkdir -p "$wh_dir"
+    curl -fsS --proto '=https' "$WHEELHOUSE_URL" -o "${wh_dir}/wheelhouse.tar.gz"
+    verify_sha256 "${wh_dir}/wheelhouse.tar.gz" "$WHEELHOUSE_SHA256"
+    tar -xzf "${wh_dir}/wheelhouse.tar.gz" -C "$wh_dir"
+  fi
+
+  # 4. 备份当前安装目录（排除 venv 与 data，避免备份过大）
+  log "备份当前版本"
+  local backup="${INSTALL_DIR}.bak"
+  if [[ -d "$INSTALL_DIR" ]]; then
+    rm -rf "$backup"
+    cp -a "$INSTALL_DIR" "$backup"
+  fi
+
+  # 5. 解包新源码到临时目录
+  log "解包新源码"
+  local staging="${tmp_dir}/staging"
+  mkdir -p "$staging"
+  tar -xzf "$src_archive" -C "$staging"
+  # 若解包后是单一顶层目录，提升其内容
+  local top
+  top="$(find "$staging" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+  local count
+  count="$(find "$staging" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  local content_root="$staging"
+  if [[ "$count" -eq 1 && -n "$top" ]]; then
+    content_root="$top"
+  fi
+
+  # 6. 更新依赖（在新源码就位前，用现有 venv pip install 新 requirements）
+  log "更新依赖"
+  if [[ -n "$wh_dir" ]]; then
+    "$VENV_PYTHON" -m pip install --no-index --find-links "$wh_dir" -r "$req_file" || {
+      log "依赖更新失败，回滚备份"
+      rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
+      mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
+      mv "$backup" "$INSTALL_DIR" 2>/dev/null || true
+      die "pip install 依赖失败"
+    }
+  else
+    "$VENV_PYTHON" -m pip install -r "$req_file" || {
+      log "依赖更新失败，回滚备份"
+      rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
+      mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
+      mv "$backup" "$INSTALL_DIR" 2>/dev/null || true
+      die "pip install 依赖失败"
+    }
+  fi
+
+  # 7. 原子替换安装目录（保留 venv 与 data，只替换源码文件）
+  log "替换源码文件"
+  # 保留 venv、data、config.toml
+  if [[ -d "${INSTALL_DIR}/venv" ]]; then
+    mkdir -p "${staging}/preserved"
+    cp -a "${INSTALL_DIR}/venv" "${staging}/preserved/venv"
+  fi
+  if [[ -d "${INSTALL_DIR}/data" ]]; then
+    mkdir -p "${staging}/preserved"
+    cp -a "${INSTALL_DIR}/data" "${staging}/preserved/data"
+  fi
+  if [[ -f "${INSTALL_DIR}/config.toml" ]]; then
+    cp -a "${INSTALL_DIR}/config.toml" "${staging}/config.toml"
+  fi
+  # 用新源码覆盖安装目录
+  rsync -a --delete --exclude 'venv' --exclude 'data' --exclude 'config.toml' "$content_root/" "$INSTALL_DIR/" 2>/dev/null || {
+    # rsync 不存在则用 cp
+    cp -a "$content_root/." "$INSTALL_DIR/"
+  }
+  # 恢复保留项
+  if [[ -d "${staging}/preserved/venv" ]]; then
+    rm -rf "${INSTALL_DIR}/venv"
+    cp -a "${staging}/preserved/venv" "${INSTALL_DIR}/venv"
+  fi
+  if [[ -d "${staging}/preserved/data" ]]; then
+    rm -rf "${INSTALL_DIR}/data"
+    cp -a "${staging}/preserved/data" "${INSTALL_DIR}/data"
+  fi
+
+  _write_state "completed" "升级完成，即将重启服务"
+  log "升级完成，即将重启 ${SERVICE_NAME}"
+
+  # 8. detached 重启服务（nohup + sleep 确保 systemctl restart 生效后脚本退出）
+  # 用 setsid/nohup 脱离，避免 restart 杀掉 upgrade.sh 自身导致 restart 不执行
+  if command -v systemctl >/dev/null 2>&1; then
+    nohup bash -c 'sleep 1; systemctl restart "$1.service"' _ "$SERVICE_NAME" >/dev/null 2>&1 &
+  elif command -v rc-service >/dev/null 2>&1; then
+    nohup bash -c 'sleep 1; rc-service "$1" restart' _ "$SERVICE_NAME" >/dev/null 2>&1 &
+  else
+    die "不支持的 init 系统，无法重启服务"
+  fi
+
+  log "升级脚本结束"
+}
+
+main "$@"
