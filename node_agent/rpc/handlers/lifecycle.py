@@ -97,6 +97,9 @@ async def report_upgrade_outcome(ctx: RpcNodeContext) -> None:
     state_file = _upgrade_state_file()
     try:
         file_stat = state_file.lstat()
+    except FileNotFoundError:
+        return
+    try:
         if (
             not stat.S_ISREG(file_stat.st_mode)
             or file_stat.st_size <= 0
