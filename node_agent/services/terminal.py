@@ -53,6 +53,7 @@ class TerminalService:
         username: str,
         password: str,
         allow_unknown_host: bool = False,
+        allow_pivot: bool = False,
     ) -> tuple[str, bool]:
         if len(self._sessions) >= MAX_TERMINAL_SESSIONS:
             logger.warning("终端会话数量已达上限")
@@ -60,7 +61,7 @@ class TerminalService:
         child = None
         login_status = False
         if sys.platform != "win32":
-            child = self._ssh_connect(host, port, username, password, allow_unknown_host)
+            child = self._ssh_connect(host, port, username, password, allow_unknown_host, allow_pivot)
             if child is False:
                 logger.warning("终端登录失败")
             else:
@@ -71,7 +72,7 @@ class TerminalService:
             child = win32_terminal
             login_status = True
 
-        session_uuid = str(uuid.uuid1())
+        session_uuid = str(uuid.uuid4())
         if login_status:
             self._sessions[session_uuid] = child
             logger.debug(f"create session uuid: {session_uuid}")
@@ -79,8 +80,16 @@ class TerminalService:
             del child
         return session_uuid, login_status
 
-    def _ssh_connect(self, host: str, port: int, username: str, password: str, allow_unknown_host: bool):
-        if not _is_loopback_host(host):
+    def _ssh_connect(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        allow_unknown_host: bool,
+        allow_pivot: bool = False,
+    ):
+        if not _is_loopback_host(host) and not allow_pivot:
             logger.warning(f"拒绝连接非本机 SSH 目标: {host}")
             return False
         port = coerce_int(port, 22, minimum=1, maximum=65535)

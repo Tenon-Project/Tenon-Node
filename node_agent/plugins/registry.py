@@ -1,6 +1,13 @@
 """Plugin registry"""
 from __future__ import annotations
 
+from node_agent.rpc.registry import (
+    PLUGIN_ACTION_REGISTRY,
+    PluginActionRegistry,
+    PluginActionSpec,
+    plugin_action,
+)
+
 
 class PluginRegistry:
     def __init__(self):
@@ -11,3 +18,12 @@ class PluginRegistry:
 
     def get(self, plugin_id: str):
         return self._plugins.get(plugin_id)
+
+
+__all__ = [
+    "PLUGIN_ACTION_REGISTRY",
+    "PluginActionRegistry",
+    "PluginActionSpec",
+    "PluginRegistry",
+    "plugin_action",
+]

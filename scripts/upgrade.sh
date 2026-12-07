@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Tenon Node Client 升级脚本（由 node:upgrade handler 调用）
+# Tenon Node Client 升级脚本（由 mTLS gRPC node:upgrade handler 调用）
 #
 # 流程：下载新源码包 → sha256 校验 → 备份当前安装目录 → 解包新源码
-#       → venv 内 pip install 更新依赖 → 原子替换安装目录 → 写状态文件
-#       → detached 重启 node-client 服务（systemd Restart=always 拉起新版本）
+#       → venv 内 pip install 更新依赖 → 原子替换安装目录（保留 venv / data / config.toml / PKI 证书）
+#       → 写状态文件 → detached 重启 node-client 服务（systemd Restart=always 拉起新版本）
 #
-# 本脚本由 node_upgrade handler 以 start_new_session=True 启动，独立于 WS 进程。
-# 重启会杀掉当前 node-client 进程，因此 completed/failed 不能通过 WS 回传，
-# 由 Panel 侧通过节点重新握手 + 版本号校验判定升级成败。
+# 本脚本以 start_new_session=True 独立运行，重启会终止当前 node-client 进程，
+# 因此由 Panel 侧通过节点重新建立 mTLS gRPC 隧道握手 + 版本号校验判定升级成败。
 set -euo pipefail
 
 # ---- 默认参数 ----
@@ -23,6 +22,8 @@ SERVICE_NAME="node-client"
 REQUEST_ID=""
 VERSION=""
 STATE_FILE=""
+GATEWAY_ENDPOINT=""
+BOOTSTRAP_TOKEN=""
 
 log() { printf '[upgrade] %s\n' "$*" >&2; }
 die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; _write_state "failed" "$*"; exit 1; }
@@ -41,6 +42,8 @@ Usage: upgrade.sh [options]
   --wheelhouse-url URL         离线 wheelhouse 下载地址（可选）
   --wheelhouse-sha256 HASH     wheelhouse SHA-256（可选）
   --service-name NAME          服务名（默认 node-client）
+  --gateway-endpoint HOST:PORT 升级时写入/更新 Go 网关 mTLS gRPC 地址（可选）
+  --bootstrap-token TOKEN      升级时写入一次性 PKI bootstrap_token（可选）
 EOF
 }
 
@@ -57,6 +60,8 @@ while [[ $# -gt 0 ]]; do
     --wheelhouse-url) WHEELHOUSE_URL="${2:-}"; shift 2 ;;
     --wheelhouse-sha256) WHEELHOUSE_SHA256="${2:-}"; shift 2 ;;
     --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
+    --gateway-endpoint) GATEWAY_ENDPOINT="${2:-}"; shift 2 ;;
+    --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unsupported argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -208,6 +213,51 @@ main() {
   if [[ -d "${staging}/preserved/data" ]]; then
     rm -rf "${INSTALL_DIR}/data"
     cp -a "${staging}/preserved/data" "${INSTALL_DIR}/data"
+  fi
+  if [[ -f "${staging}/config.toml" ]]; then
+    cp -a "${staging}/config.toml" "${INSTALL_DIR}/config.toml"
+    chmod 0600 "${INSTALL_DIR}/config.toml"
+  fi
+  if [[ -d "${INSTALL_DIR}/data/pki" ]]; then
+    chmod 0700 "${INSTALL_DIR}/data/pki"
+  fi
+
+  # 若本次升级携带 mTLS gRPC 网关参数，安全写入 config.toml
+  if [[ -f "${INSTALL_DIR}/config.toml" && ( -n "$GATEWAY_ENDPOINT" || -n "$BOOTSTRAP_TOKEN" ) ]]; then
+    TENON_CFG_PATH="${INSTALL_DIR}/config.toml" \
+    TENON_GATEWAY_ENDPOINT="$GATEWAY_ENDPOINT" \
+    TENON_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+    "$VENV_PYTHON" - <<'PY'
+import json, os, re
+from pathlib import Path
+
+cfg_path = Path(os.environ["TENON_CFG_PATH"])
+raw = cfg_path.read_text(encoding="utf-8")
+updates = {}
+if os.environ.get("TENON_GATEWAY_ENDPOINT", "").strip():
+    updates["gateway_grpc_endpoint"] = os.environ["TENON_GATEWAY_ENDPOINT"].strip()
+if os.environ.get("TENON_BOOTSTRAP_TOKEN", "").strip():
+    updates["bootstrap_token"] = os.environ["TENON_BOOTSTRAP_TOKEN"].strip()
+updates["require_mtls"] = True
+
+def fmt(v):
+    return ("true" if v else "false") if isinstance(v, bool) else json.dumps(str(v))
+
+sec_match = re.search(r"(?ms)^\[server\]\s*\n(.*?)(?=^\[|\Z)", raw)
+if sec_match:
+    body = sec_match.group(1)
+    for k, v in updates.items():
+        pat = re.compile(rf"(?m)^(\s*{re.escape(k)}\s*=).*$")
+        if pat.search(body):
+            body = pat.sub(f"{k} = {fmt(v)}", body, count=1)
+        else:
+            if body and not body.endswith("\n"):
+                body += "\n"
+            body += f"{k} = {fmt(v)}\n"
+    raw = raw[:sec_match.start(1)] + body + raw[sec_match.end(1):]
+cfg_path.write_text(raw, encoding="utf-8")
+PY
+    chmod 0600 "${INSTALL_DIR}/config.toml"
   fi
 
   _write_state "completed" "升级完成，即将重启服务"

@@ -121,14 +121,12 @@ class PerProcessGpuService:
     are idempotent and serialize through the asyncio event loop.
     """
 
-    def __init__(self, client, nvml_module=None, time_func=None, batch_sender=None):
-        self._client = client
+    def __init__(self, nvml_module=None, time_func=None):
         self._state = _ServiceState()
         self._nvml = nvml_module
         self._nvml_initialized = False
         self._nvml_init_error = ""
         self._time = time_func or time.time
-        self._batch_sender = batch_sender
         self._lock = asyncio.Lock()
 
     async def enable(
@@ -162,8 +160,16 @@ class PerProcessGpuService:
         async with self._lock:
             self._state.enabled = False
             await self._stop_task_if_running()
-            if self._state.buffer:
-                await self._flush_locked()
+            self._state.buffer.clear()
+            self._state.last_flush_at = self._time()
+
+    async def drain_samples(self) -> list[dict]:
+        """取出当前缓冲的按进程 GPU 采样，交由 TelemetryBatch 统一上报。"""
+        async with self._lock:
+            samples = list(self._state.buffer)
+            self._state.buffer.clear()
+            self._state.last_flush_at = self._time()
+            return samples
 
     async def configure(
         self,
@@ -240,12 +246,6 @@ class PerProcessGpuService:
                     await self._sample_once()
                 except Exception as exc:
                     logger.warning(f"per_proc_gpu sample tick failed: {exc}")
-                now = self._time()
-                buffer_full = len(self._state.buffer) >= self._state.max_samples_per_batch
-                time_elapsed = (now - self._state.last_flush_at) >= self._state.batch_seconds
-                if (buffer_full or time_elapsed) and self._state.buffer:
-                    async with self._lock:
-                        await self._flush_locked()
                 elapsed = self._time() - tick_started
                 sleep_for = max(0.1, self._state.sample_interval_seconds - elapsed)
                 try:
@@ -357,22 +357,3 @@ class PerProcessGpuService:
                 "dec": float(getattr(sample, "decUtil", 0) or 0),
             }
         return out
-
-    async def _flush_locked(self) -> None:
-        if not self._state.buffer:
-            self._state.last_flush_at = self._time()
-            return
-        samples = list(self._state.buffer)
-        self._state.buffer.clear()
-        self._state.last_flush_at = self._time()
-        payload = {"samples": samples}
-        try:
-            if self._batch_sender is not None:
-                await self._batch_sender(payload)
-            else:
-                await self._client.websocket_send_json({
-                    "action": "panel:per_proc_gpu_batch",
-                    "data": payload,
-                })
-        except Exception as exc:
-            logger.warning(f"per_proc_gpu batch send failed: {exc}")

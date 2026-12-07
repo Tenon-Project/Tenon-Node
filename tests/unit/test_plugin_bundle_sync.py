@@ -15,10 +15,13 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
+from node_agent.gen.tenon_proto.tenon.node.v1 import plugin_pb2
 from node_agent.plugins.bundle_installer import NodePluginBundleInstaller, NodePluginInstallResult
 from node_agent.plugins.bundle_trust import canonical_bundle_signature_payload
 from node_agent.protocol.parsers import parse_plugin_sync
-from node_agent.transport.action_dispatcher import NodeActionDispatcher
+from node_agent.protocol.signing import generate_grpc_signature
+from node_agent.rpc.bootstrap import build_grpclib_mapping
+from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
 from utils.plugin_manager import NodePluginManager
 
 
@@ -423,22 +426,9 @@ def test_installed_archive_tampering_is_rejected_on_reload(tmp_path: Path) -> No
 
 
 def test_dispatcher_runs_sync_in_background_and_reports_result(monkeypatch) -> None:
-    """同步下载不得阻塞分派循环，完成后必须回传签名结果动作。"""
+    """SyncBundle gRPC RPC 应校验后触发同步安装并返回结构化响应。"""
     bundle = _bundle_bytes()
-
-    class Client:
-        """记录节点同步结果的分派客户端。"""
-
-        def __init__(self) -> None:
-            self.messages: list[dict[str, object]] = []
-
-        def current_config(self) -> dict[str, object]:
-            """返回通用插件安全配置。"""
-            return _CONFIG
-
-        async def websocket_send_json(self, message: dict[str, object]) -> None:
-            """记录结果消息。"""
-            self.messages.append(message)
+    raw = _payload(bundle)
 
     async def fake_sync(payload, ws, config_getter):
         """模拟通用安装器完成同步。"""
@@ -452,26 +442,40 @@ def test_dispatcher_runs_sync_in_background_and_reports_result(monkeypatch) -> N
         )
 
     monkeypatch.setattr(
-        "node_agent.transport.action_dispatcher.node_plugin_manager.sync_plugin_bundle",
+        "utils.plugin_manager.node_plugin_manager.sync_plugin_bundle",
         fake_sync,
     )
-    client = Client()
-    dispatcher = NodeActionDispatcher(client)
+    token = "plugin-sync-token"
+    method = "/tenon.node.v1.PluginService/SyncBundle"
+    ctx = RpcNodeContext(
+        config_getter=lambda: _CONFIG,
+        token_getter=lambda: token,
+        outbound=GrpcOutboundBridge(lambda: "node-1"),
+    )
+    handler = build_grpclib_mapping(lambda: ctx)[method].func
+    req = plugin_pb2.PluginSyncBundleRequest(**raw)
+    meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
 
-    async def run() -> None:
-        await dispatcher.plugin_sync(_payload(bundle))
-        await asyncio.gather(*tuple(dispatcher._plugin_sync_tasks))
+    class _Stream:
+        def __init__(self):
+            self.metadata = meta
+            self.peer = None
+            self.deadline = None
+            self.user_agent = None
+            self.responses = []
 
-    asyncio.run(run())
+        async def recv_message(self):
+            return req
 
-    assert client.messages == [{
-        "action": "plugin:sync:result",
-        "data": {
-            "plugin_id": "sample-runtime",
-            "version": "1.0.0",
-            "sha256": hashlib.sha256(bundle).hexdigest(),
-            "ok": True,
-            "changed": True,
-            "sync_request_id": "2ae19ef2-8df6-4a62-9ded-e6423cf7ed71",
-        },
-    }]
+        async def send_message(self, message, *, end=False):
+            self.responses.append(message)
+
+    stream = _Stream()
+    asyncio.run(handler(stream))
+    resp = stream.responses[0]
+    assert resp.plugin_id == "sample-runtime"
+    assert resp.version == "1.0.0"
+    assert resp.sha256 == hashlib.sha256(bundle).hexdigest()
+    assert resp.ok is True
+    assert resp.changed is True
+    assert resp.sync_request_id == "2ae19ef2-8df6-4a62-9ded-e6423cf7ed71"

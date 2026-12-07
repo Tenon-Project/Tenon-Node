@@ -2,24 +2,42 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
 import pytest
 
+from node_agent.gen.tenon_proto.tenon.node.v1 import diagnostics_pb2
 from node_agent.protocol.actions import needs_signature
 from node_agent.protocol.parsers import parse_system_log_follow, parse_system_log_query
+from node_agent.protocol.signing import generate_grpc_signature
+from node_agent.rpc.bootstrap import build_grpclib_mapping, get_registered_methods
+from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
 from node_agent.services.system_logs import SystemLogQuery, _follow_argv, query_logs
-from node_agent.transport.action_dispatcher import NodeActionDispatcher
 
 
-class _FollowClient:
-    def __init__(self, enabled: bool):
-        self.enabled = enabled
-        self.sent: list[dict] = []
+class _UnaryStream:
+    def __init__(self, msg, metadata):
+        self._msg = msg
+        self.metadata = metadata
+        self.peer = None
+        self.deadline = None
+        self.user_agent = None
+        self.responses = []
 
-    def safe_enabled(self, key, default=False):
-        return self.enabled if key == "system_log_follow" else default
+    async def recv_message(self):
+        return self._msg
 
-    async def websocket_send_json(self, value):
-        self.sent.append(value)
+    async def send_message(self, message, *, end=False):
+        self.responses.append(message)
+
+    async def send_initial_metadata(self, *, metadata=None):
+        pass
+
+    async def send_trailing_metadata(self, *, status=Status.OK, status_message=None, metadata=None):
+        pass
+
+    async def cancel(self):
+        pass
 
 
 def test_system_log_query_rejects_service_injection_before_subprocess():
@@ -115,21 +133,23 @@ def test_system_log_query_rejects_service_id_for_non_service_source():
 
 
 def test_system_log_follow_actions_are_signed_and_disabled_flag_returns_failure_without_task():
+    method = "/tenon.node.v1.DiagnosticsService/FollowSystemLogs"
+    assert get_registered_methods()[method].critical is True
     assert needs_signature("node:system_log_follow")
-    assert needs_signature("node:system_log_follow_stop")
-    assert needs_signature("panel:system_log_follow_started")
-    assert needs_signature("panel:system_log_follow_entry")
-    assert needs_signature("panel:system_log_follow_result")
-    client = _FollowClient(enabled=False)
-    dispatcher = NodeActionDispatcher(client)
-    asyncio.run(dispatcher.system_log_follow({
-        "request_id": "6d49c987-7dc7-4b2c-8c82-8a7002f43994", "source": "agent", "service_id": "", "contains": "", "max_seconds": 60,
-    }))
-    assert client.sent == [{
-        "action": "panel:system_log_follow_result",
-        "data": {
-            "request_id": "6d49c987-7dc7-4b2c-8c82-8a7002f43994", "status": "failed",
-            "error_code": "PERMISSION_DENIED", "error": "节点未启用系统日志跟随能力",
-        },
-    }]
-    assert not dispatcher._system_log_follow_tasks
+    token = "syslog-token"
+    ctx = RpcNodeContext(
+        config_getter=lambda: {"safe": {"system_log_follow": False}},
+        token_getter=lambda: token,
+        outbound=GrpcOutboundBridge(lambda: "node-1"),
+    )
+    handler = build_grpclib_mapping(lambda: ctx)[method].func
+    req = diagnostics_pb2.FollowSystemLogsRequest(
+        request_id="6d49c987-7dc7-4b2c-8c82-8a7002f43994",
+        source="agent",
+        max_seconds=60,
+    )
+    meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
+    stream = _UnaryStream(req, meta)
+    with pytest.raises(GRPCError) as exc_info:
+        asyncio.run(handler(stream))
+    assert exc_info.value.status == Status.PERMISSION_DENIED

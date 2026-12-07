@@ -808,11 +808,20 @@ class NodePluginBase:
 
     # ===== 便利方法：网络请求 =====
 
+    @staticmethod
+    def _require_http_url(url: str) -> None:
+        """拒绝非 http/https URL，防止插件用 file:// 读取宿主文件。"""
+        from urllib.parse import urlparse
+
+        parsed = urlparse(str(url or ''))
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            raise PermissionError('插件网络请求仅允许 http/https URL')
+
     def http_get(self, url: str, **kwargs):
         """发起 HTTP GET 请求（需要 network.access 权限）"""
         self._require_permission('network.access')
+        self._require_http_url(url)
         import urllib.request
-        import json as json_module
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, **kwargs) as resp:
             return resp.read().decode('utf-8')
@@ -820,6 +829,7 @@ class NodePluginBase:
     def http_post(self, url: str, data: dict = None, json: dict = None):
         """发起 HTTP POST 请求（需要 network.access 权限）"""
         self._require_permission('network.access')
+        self._require_http_url(url)
         import urllib.request
         import json as json_module
         body = None
@@ -1207,6 +1217,7 @@ class NodePluginManager:
         self._manifests[plugin_id] = manifest
 
         from node_agent.protocol.actions import get_all_actions
+        from node_agent.rpc.registry import PLUGIN_ACTION_REGISTRY
 
         action_specs = get_all_actions()
         for full_action in registered_actions:
@@ -1219,6 +1230,23 @@ class NodePluginManager:
                 timeout_seconds=action_spec.timeout_seconds,
                 channel=action_spec.channel,
             )
+            action_short = full_action.split(":", 2)[2] if full_action.count(":") >= 2 else full_action
+            async def _dispatch_to_worker(
+                payload: dict,
+                _plugin=plugin,
+                _action=full_action,
+                _timeout=action_spec.timeout_seconds,
+            ):
+                return await _plugin.invoke_action(_action, payload, _timeout)
+
+            if PLUGIN_ACTION_REGISTRY.resolve(full_action) is None:
+                PLUGIN_ACTION_REGISTRY.register_action(
+                    plugin_id,
+                    action_short,
+                    _dispatch_to_worker,
+                    critical=action_spec.critical,
+                    timeout_seconds=action_spec.timeout_seconds,
+                )
 
         logger.success(
             f"节点插件 {plugin_id} ({plugin.plugin_name} v{plugin.version}) "
@@ -1228,6 +1256,7 @@ class NodePluginManager:
     def unload_plugin(self, plugin_id: str):
         plugin_id = _validate_plugin_name(plugin_id, 'ID')
         from node_agent.protocol.actions import unregister_plugin_actions
+        from node_agent.rpc.registry import PLUGIN_ACTION_REGISTRY
 
         plugin = self._plugins.pop(plugin_id, None)
         manifest = self._manifests.pop(plugin_id, None)
@@ -1246,6 +1275,7 @@ class NodePluginManager:
 
             logger.success(f"节点插件 {plugin_id} 已卸载")
         unregister_plugin_actions(plugin_id)
+        PLUGIN_ACTION_REGISTRY.unregister_plugin(plugin_id)
 
     @staticmethod
     def _close_plugin_runtime(plugin: IsolatedNodePluginProxy) -> None:

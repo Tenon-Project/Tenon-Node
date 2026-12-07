@@ -1,7 +1,7 @@
 """CLI 共享工具：配置定位、加载、敏感字段打码、节点信息采集。
 
 这些函数纯本地、无副作用（除读取文件），供各子命令复用，
-避免直接依赖 utils/config.py 的全局单例与 websocket_client.py 的 WS 实例。
+避免直接依赖 utils/config.py 的全局单例与网络隧道实例。
 """
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ try:  # Python 3.11+ 内置 tomllib，低版本回退 tomli
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
-# 协议版本，与 node_agent/transport/websocket_client.py 握手保持一致
-PROTOCOL_VERSION = 29
+# 协议版本，与 node_agent/rpc/client_tunnel.py 握手保持一致
+PROTOCOL_VERSION = 30
 
 # 敏感字段：展示时默认打码
 SENSITIVE_KEYS = {"client_token", "signing_token", "node_token", "password"}

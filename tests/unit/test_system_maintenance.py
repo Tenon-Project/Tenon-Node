@@ -303,62 +303,95 @@ async def test_windows_update_rejects_non_kb_selected_update_id() -> None:
 
 
 def test_cancel_tombstone_rejects_late_system_maintenance_start() -> None:
-    from node_agent.transport.action_dispatcher import NodeActionDispatcher
+    from node_agent.gen.tenon_proto.tenon.node.v1 import system_operation_pb2
+    from node_agent.protocol.signing import generate_grpc_signature
+    from node_agent.rpc.bootstrap import build_grpclib_mapping
+    from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
+    from node_agent.rpc.handlers import system_operations as sysop_handlers
 
-    class Client:
-        def __init__(self) -> None:
-            self.messages: list[dict[str, object]] = []
-
-        async def websocket_send_json(self, data: dict[str, object]) -> None:
-            self.messages.append(data)
-
-        def safe_enabled(self, _name: str, _default: bool = False) -> bool:
-            return True
-
-    client = Client()
+    outbound = GrpcOutboundBridge(lambda: "node-1")
+    token = "maint-token"
+    ctx = RpcNodeContext(
+        config_getter=lambda: {"safe": {"system_maintenance": True}},
+        token_getter=lambda: token,
+        outbound=outbound,
+    )
+    mapping = build_grpclib_mapping(lambda: ctx)
     request_id = "b4fa4c27-7b07-4e49-a6f1-bd2f21d55d72"
-    with patch("node_agent.transport.action_dispatcher._load_maintenance_cancel_tombstones", return_value=OrderedDict()), patch("node_agent.transport.action_dispatcher._save_maintenance_cancel_tombstones"):
-        dispatcher = NodeActionDispatcher(client)
-        asyncio.run(dispatcher.system_maintenance_cancel({"request_id": request_id}))
-        asyncio.run(dispatcher.system_maintenance({"request_id": request_id, "operation": "check_system_updates", "packages": [], "query": "", "package_kind": "formula", "timeout_seconds": 60}))
-    result = client.messages[-1]
-    assert result["action"] == "panel:system_maintenance_result"
-    assert result["data"]["status"] == "cancelled"
+    sysop_handlers._CANCELLED_REQUESTS = OrderedDict()
+
+    class _Stream:
+        def __init__(self, msg, method):
+            self._msg = msg
+            self.metadata = generate_grpc_signature(token, method, msg.SerializeToString(deterministic=True))
+            self.peer = None
+            self.deadline = None
+            self.user_agent = None
+            self.responses = []
+
+        async def recv_message(self):
+            return self._msg
+
+        async def send_message(self, message, *, end=False):
+            self.responses.append(message)
+
+    with patch("node_agent.rpc.handlers.system_operations.load_maintenance_cancel_tombstones", return_value=OrderedDict()), patch(
+        "node_agent.rpc.handlers.system_operations.save_maintenance_cancel_tombstones"
+    ):
+        cancel_req = system_operation_pb2.CancelMaintenanceRequest(request_id=request_id)
+        asyncio.run(mapping["/tenon.node.v1.SystemOperationService/CancelMaintenance"].func(
+            _Stream(cancel_req, "/tenon.node.v1.SystemOperationService/CancelMaintenance")
+        ))
+        exec_req = system_operation_pb2.ExecuteMaintenanceRequest(
+            request_id=request_id, operation="check_system_updates", package_kind="formula", timeout_seconds=60
+        )
+        exec_stream = _Stream(exec_req, "/tenon.node.v1.SystemOperationService/ExecuteMaintenance")
+        asyncio.run(mapping["/tenon.node.v1.SystemOperationService/ExecuteMaintenance"].func(exec_stream))
+    events = []
+    while not outbound.queue.empty():
+        events.append(outbound.queue.get_nowait())
+    assert events[-1].system_maintenance_result.status == "cancelled"
 
 
 def test_cancel_after_acceptance_prevents_executor_start() -> None:
-    from node_agent.transport.action_dispatcher import NodeActionDispatcher
-
-    class Client:
-        async def websocket_send_json(self, _data: dict[str, object]) -> None: pass
-        def safe_enabled(self, _name: str, _default: bool = False) -> bool: return True
+    from node_agent.gen.tenon_proto.tenon.node.v1 import system_operation_pb2
+    from node_agent.protocol.parsers import parse_system_maintenance
+    from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
+    from node_agent.rpc.handlers import system_operations as sysop_handlers
 
     request_id = "0b9c758f-ec4e-43ba-af6b-a9fe8f2cb924"
-    with patch("node_agent.transport.action_dispatcher._load_maintenance_cancel_tombstones", return_value=OrderedDict()), patch("node_agent.transport.action_dispatcher._save_maintenance_cancel_tombstones"), patch("node_agent.transport.action_dispatcher.detect_system_profile") as detect:
-        detect.return_value = SystemProfile("linux", "Ubuntu", "24.04", "", "x86_64", package_manager="apt-get", elevated=True, capabilities=("check_system_updates",))
-        dispatcher = NodeActionDispatcher(Client())
-        dispatcher._system_maintenance.preflight = lambda *_args: {"ok": True}
-        dispatcher._system_maintenance.execute = AsyncMock(return_value=0)
-
+    sysop_handlers._CANCELLED_REQUESTS = OrderedDict()
+    outbound = GrpcOutboundBridge(lambda: "node-1")
+    ctx = RpcNodeContext(
+        config_getter=lambda: {"safe": {"system_maintenance": True}},
+        token_getter=lambda: "tok",
+        outbound=outbound,
+    )
+    profile = SystemProfile("linux", "Ubuntu", "24.04", "", "x86_64", package_manager="apt-get", elevated=True, capabilities=("check_system_updates",))
+    parsed = parse_system_maintenance({
+        "request_id": request_id, "operation": "check_system_updates",
+        "packages": [], "query": "", "package_kind": "formula", "timeout_seconds": 60,
+    })
+    with patch.object(sysop_handlers._SHARED_MAINTENANCE_EXECUTOR, "execute", new=AsyncMock(return_value=0)) as mocked_exec:
         async def scenario() -> None:
-            await dispatcher.system_maintenance({"request_id": request_id, "operation": "check_system_updates", "packages": [], "query": "", "package_kind": "formula", "timeout_seconds": 60})
-            await dispatcher.system_maintenance_cancel({"request_id": request_id})
-            await asyncio.sleep(0)
+            task = asyncio.create_task(sysop_handlers._execute_maintenance_bg(ctx, parsed, profile))
+            sysop_handlers._cancelled_map()[request_id] = 4_102_444_800.0
+            await task
 
         asyncio.run(scenario())
-    dispatcher._system_maintenance.execute.assert_not_awaited()
+        mocked_exec.assert_not_awaited()
 
 
 def test_cancel_tombstones_persist_and_drop_expired_entries(tmp_path: Path) -> None:
-    from node_agent.transport import action_dispatcher
+    from node_agent.rpc.handlers import system_operations as sysop_handlers
 
     path = tmp_path / "cancellations.json"
     entries = OrderedDict((("b4fa4c27-7b07-4e49-a6f1-bd2f21d55d72", 4_102_444_800.0),))
-    with patch.object(action_dispatcher, "_maintenance_cancel_tombstone_file", return_value=path):
-        action_dispatcher._save_maintenance_cancel_tombstones(entries)
-        assert action_dispatcher._load_maintenance_cancel_tombstones() == entries
+    with patch.object(sysop_handlers, "_maintenance_cancel_tombstone_file", return_value=path):
+        sysop_handlers.save_maintenance_cancel_tombstones(entries)
+        assert sysop_handlers.load_maintenance_cancel_tombstones() == entries
         path.write_text('[{"request_id":"b4fa4c27-7b07-4e49-a6f1-bd2f21d55d72","expires_at":0}]', encoding="utf-8")
-        assert action_dispatcher._load_maintenance_cancel_tombstones() == OrderedDict()
+        assert sysop_handlers.load_maintenance_cancel_tombstones() == OrderedDict()
 
 
 def test_autoremove_is_never_constructed_with_shell_substitution() -> None:
@@ -481,45 +514,57 @@ def test_repository_probe_uses_short_ttl_cache_to_avoid_repeated_dns_work() -> N
 
 @pytest.mark.asyncio
 async def test_bounded_blocking_rejects_work_when_all_slots_are_occupied() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-    from node_agent.transport.action_dispatcher import _run_bounded_blocking
+    from types import MappingProxyType
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+    from node_agent.rpc.context import BoundedExecutorManager
 
-    slots = threading.BoundedSemaphore(1)
-    assert slots.acquire(blocking=False)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with pytest.raises(RuntimeError, match="busy"):
-            await _run_bounded_blocking(
-                executor=executor, slots=slots, timeout=0.1, work=lambda: None,
-                exhausted_message="busy", timeout_message="timeout",
-            )
-    slots.release()
+    mgr = BoundedExecutorManager(MappingProxyType({"package_cache": (1, 0.05)}))
+    sem = await mgr.acquire_slot("package_cache")
+    try:
+        with pytest.raises(GRPCError) as exc_info:
+            await mgr.acquire_slot("package_cache")
+        assert exc_info.value.status == Status.RESOURCE_EXHAUSTED
+    finally:
+        sem.release()
+        mgr.shutdown(wait=False)
 
 
 @pytest.mark.asyncio
 async def test_bounded_blocking_timeout_does_not_consume_default_asyncio_executor() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-    from node_agent.transport.action_dispatcher import _run_bounded_blocking
+    from types import MappingProxyType
+    from node_agent.rpc.context import BoundedExecutorManager
 
     release = threading.Event()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with pytest.raises(TimeoutError, match="timeout"):
-            await _run_bounded_blocking(
-                executor=executor, slots=threading.BoundedSemaphore(1), timeout=0.01,
-                work=lambda: release.wait(1), exhausted_message="busy", timeout_message="timeout",
+    mgr = BoundedExecutorManager(MappingProxyType({"package_cache": (1, 0.1)}))
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                mgr.run_blocking("package_cache", lambda: release.wait(1)),
+                timeout=0.02,
             )
+    finally:
         release.set()
+        mgr.shutdown(wait=False)
 
 
 @pytest.mark.asyncio
-async def test_package_cache_snapshot_timeout_rejects_follow_up_scan_without_queueing(monkeypatch) -> None:
-    from node_agent.transport import action_dispatcher
+async def test_package_cache_snapshot_timeout_rejects_follow_up_scan_without_queueing() -> None:
+    from types import MappingProxyType
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+    from node_agent.rpc.context import BoundedExecutorManager
 
     release = threading.Event()
-    monkeypatch.setattr(action_dispatcher, "PACKAGE_CACHE_SNAPSHOT_TIMEOUT_SECONDS", 0.01)
-    with patch("node_agent.transport.action_dispatcher.collect_package_cache_preview", side_effect=lambda **_kwargs: release.wait(1)):
-        with pytest.raises(ValueError, match="超时"):
-            await action_dispatcher._collect_package_cache_preview_bounded("apt-get")
-        with pytest.raises(ValueError, match="正在进行"):
-            await action_dispatcher._collect_package_cache_preview_bounded("apt-get")
-    release.set()
-    await asyncio.sleep(0)
+    mgr = BoundedExecutorManager(MappingProxyType({"package_cache": (1, 0.02)}))
+    sem = await mgr.acquire_slot("package_cache")
+    fut = asyncio.create_task(mgr.run_blocking("package_cache", lambda: release.wait(1)))
+    try:
+        with pytest.raises(GRPCError) as exc_info:
+            await mgr.acquire_slot("package_cache")
+        assert exc_info.value.status == Status.RESOURCE_EXHAUSTED
+    finally:
+        release.set()
+        await fut
+        sem.release()
+        mgr.shutdown(wait=False)

@@ -64,13 +64,16 @@ class NodeRuntimeServices:
             docker_manager=DockerService(websocket, safe_getter),
             drift_probe=DriftProbeService(websocket),
             remote_desktop=RemoteDesktopService(websocket, session),
-            per_proc_gpu=PerProcessGpuService(websocket),
+            per_proc_gpu=PerProcessGpuService(),
         )
 
     def set_command_policy(self, command_policy: dict) -> None:
-        self.shell_task.set_command_policy(command_policy)
-        self.shell_execute.set_command_policy(command_policy)
-        self.exec_shell_single.set_command_policy(command_policy)
+        if self.shell_task is not None:
+            self.shell_task.set_command_policy(command_policy)
+        if self.shell_execute is not None:
+            self.shell_execute.set_command_policy(command_policy)
+        if self.exec_shell_single is not None:
+            self.exec_shell_single.set_command_policy(command_policy)
 
     async def close(self) -> None:
         await stop_get_process_list()

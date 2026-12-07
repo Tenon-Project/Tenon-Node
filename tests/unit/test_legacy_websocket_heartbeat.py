@@ -1,5 +1,7 @@
+"""gRPC 隧道心跳、握手能力与安全开关上报单元测试（替代原单连接 WS 心跳测试）。"""
+from __future__ import annotations
+
 import asyncio
-import json
 from pathlib import Path
 import sys
 
@@ -7,79 +9,52 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from node_agent.transport.websocket_client import NodeWebSocketClient
-from node_agent.protocol.actions import register_plugin_actions, unregister_plugin_actions
+from node_agent.gen.tenon_proto.tenon.gateway.v1 import lifecycle_pb2
+from node_agent.rpc.client_tunnel import (
+    NodeGrpcTunnelClient,
+    PROTOCOL_VERSION,
+    _DEFAULT_CAPABILITIES,
+)
+from node_agent.rpc.registry import PLUGIN_ACTION_REGISTRY
 
 
-class FakeWs:
-    closed = False
-
-    def __init__(self):
-        self.sent = []
-
-    async def send_str(self, data):
-        self.sent.append(json.loads(data))
+def test_grpc_protocol_version_and_capabilities() -> None:
+    assert PROTOCOL_VERSION >= 30
+    assert "grpc_reverse_tunnel" in _DEFAULT_CAPABILITIES
+    assert "node_upgrade" in _DEFAULT_CAPABILITIES
 
 
-def _new_client(ws=None):
-    client = NodeWebSocketClient(session=None)
-    client._ws = ws or FakeWs()
-    client.node_config = {}
-    return client
+def test_grpc_tunnel_init_config_updates_intervals() -> None:
+    client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {"client_name": "n1"}})
+    asyncio.run(client._on_init_config({"heartbeat_time": 12, "upload_data_interval": 7}))
+    assert client._heartbeat_interval == 12
+    assert client._telemetry_interval == 7
 
 
-def test_legacy_heartbeat_interval_uses_panel_milliseconds():
-    client = _new_client()
-    client.node_config = {"heartbeat_time": 3000}
+def test_grpc_tunnel_heartbeat_loop_sends_heartbeat_request() -> None:
+    client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {"client_name": "n1"}})
+    client._heartbeat_interval = 1
+    sent: list[lifecycle_pb2.HeartbeatRequest] = []
 
-    assert client._heartbeat_interval_seconds() == 3
+    class _Stub:
+        async def Heartbeat(self, req: lifecycle_pb2.HeartbeatRequest) -> lifecycle_pb2.HeartbeatResponse:
+            sent.append(req)
+            client._closing = True
+            return lifecycle_pb2.HeartbeatResponse(ok=True, server_time_ms=1234, config_stale=True)
 
-
-def test_legacy_heartbeat_interval_has_safe_minimum():
-    client = _new_client()
-    client.node_config = {"heartbeat_time": 20}
-
-    assert client._heartbeat_interval_seconds() == 1
-
-
-def test_legacy_send_heartbeat_uses_node_heartbeat_action():
-    ws = FakeWs()
-    client = _new_client(ws)
-
-    asyncio.run(client._send_heartbeat())
-
-    assert ws.sent[0]["action"] == "node:heartbeat"
-    assert "timestamp" in ws.sent[0]["data"]
+    asyncio.run(client._heartbeat_loop(_Stub(), "n1"))
+    assert len(sent) == 1
+    assert sent[0].node_uuid == "n1"
+    assert sent[0].sequence == 1
 
 
-def test_legacy_handshake_exports_registered_plugin_capabilities():
-    ws = FakeWs()
-    client = _new_client(ws)
-    client._config_getter = lambda: {"safe": {"load_plugins": True}}
-    register_plugin_actions("sample-runtime", (
-        {"name": "prepare", "handler": "handle_prepare"},
-        {"name": "cleanup", "handler": "handle_cleanup"},
-    ))
+def test_plugin_action_registry_namespaces_actions() -> None:
+    async def _noop(payload: dict) -> dict:
+        return payload
 
+    spec = PLUGIN_ACTION_REGISTRY.register_action("sample-hb", "prepare", _noop, critical=True)
     try:
-        asyncio.run(client._send_handshake())
+        assert spec.qualified_name == "plugin:sample-hb:prepare"
+        assert PLUGIN_ACTION_REGISTRY.resolve("plugin:sample-hb:prepare") is spec
     finally:
-        unregister_plugin_actions("sample-runtime")
-
-    data = ws.sent[0]["data"]
-    assert "plugin:sample-runtime:prepare" in data["capabilities"]
-    assert "plugin:sample-runtime:cleanup" in data["capabilities"]
-    assert data["safe_flags"]["load_plugins"] is True
-    assert "sample_runtime" not in data["safe_flags"]
-
-
-def test_legacy_handshake_exports_node_upgrade_capability():
-    ws = FakeWs()
-    client = _new_client(ws)
-    client._config_getter = lambda: {"safe": {"node_upgrade": True}}
-
-    asyncio.run(client._send_handshake())
-
-    data = ws.sent[0]["data"]
-    assert "node:upgrade" in data["capabilities"]
-    assert data["safe_flags"]["node_upgrade"] is True
+        PLUGIN_ACTION_REGISTRY.unregister_plugin("sample-hb")

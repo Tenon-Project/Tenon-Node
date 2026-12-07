@@ -1,25 +1,41 @@
 import asyncio
 from unittest.mock import patch
 
+from node_agent.gen.tenon_proto.tenon.node.v1 import diagnostics_pb2
+from node_agent.protocol.signing import generate_grpc_signature
+from node_agent.rpc.bootstrap import build_grpclib_mapping
+from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
+from node_agent.rpc.handlers import diagnostics as diag_handlers
+from node_agent.rpc.proto_helpers import json_fallback_to_obj
 from node_agent.services.inventory import _gpu_inventory, _system_security, collect_inventory
-from node_agent.transport.action_dispatcher import NodeActionDispatcher
+
+_TOKEN = "test-inventory-token"
+_METHOD = "/tenon.node.v1.DiagnosticsService/CollectInventory"
 
 
-class _Client:
-    def __init__(self):
-        self.sent: list[dict] = []
+class _UnaryStream:
+    def __init__(self, msg, metadata):
+        self._msg = msg
+        self.metadata = metadata
+        self.peer = None
+        self.deadline = None
+        self.user_agent = None
+        self.responses = []
 
-    def safe_enabled(self, key, default=False):
-        return key == "inventory_collect"
+    async def recv_message(self):
+        return self._msg
 
-    def current_config(self):
-        return {
-            "server": {"enable_SSL": True, "require_mtls": True, "client_token": "must-not-leak"},
-            "safe": {"inventory_collect": True, "network_diagnose": True, "private_value": "must-not-leak"},
-        }
+    async def send_message(self, message, *, end=False):
+        self.responses.append(message)
 
-    async def websocket_send_json(self, value):
-        self.sent.append(value)
+    async def send_initial_metadata(self, *, metadata=None):
+        pass
+
+    async def send_trailing_metadata(self, *, status=None, status_message=None, metadata=None):
+        pass
+
+    async def cancel(self):
+        pass
 
 
 def test_security_inventory_is_allowlisted_and_never_returns_configuration_values():
@@ -152,24 +168,46 @@ def test_hardware_inventory_stays_within_host_contract_for_legacy_nvidia_device(
 
 
 def test_inventory_action_passes_only_current_configuration_to_the_collector():
-    client = _Client()
-    dispatcher = NodeActionDispatcher(client)
-    with patch("node_agent.transport.action_dispatcher.collect_inventory", return_value={"hostname": "node"}) as collect:
-        asyncio.run(dispatcher.inventory_collect({"request_id": "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0"}))
-    collect.assert_called_once_with(client.current_config())
-    assert client.sent == [{
-        "action": "panel:inventory_collect_result",
-        "data": {"request_id": "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0", "ok": True, "result": {"hostname": "node"}},
-    }]
+    diag_handlers._INVENTORY_CACHE.clear()
+    cfg = {
+        "server": {"enable_SSL": True, "require_mtls": True, "client_token": "must-not-leak"},
+        "safe": {"inventory_collect": True, "network_diagnose": True, "private_value": "must-not-leak"},
+    }
+    ctx = RpcNodeContext(
+        config_getter=lambda: cfg,
+        token_getter=lambda: _TOKEN,
+        outbound=GrpcOutboundBridge(lambda: "node-1"),
+    )
+    handler = build_grpclib_mapping(lambda: ctx)[_METHOD].func
+    req = diagnostics_pb2.CollectInventoryRequest(request_id="5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0")
+    meta = generate_grpc_signature(_TOKEN, _METHOD, req.SerializeToString(deterministic=True))
+    stream = _UnaryStream(req, meta)
+    with patch("node_agent.rpc.handlers.diagnostics.collect_inventory", return_value={"hostname": "node"}) as collect:
+        asyncio.run(handler(stream))
+    collect.assert_called_once_with(cfg)
+    resp = stream.responses[0]
+    assert resp.ok is True
+    assert resp.request_id == "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0"
+    assert json_fallback_to_obj(resp.result) == {"hostname": "node"}
 
 
 def test_inventory_action_reuses_one_bounded_collection_for_duplicate_request_id():
-    client = _Client()
-    dispatcher = NodeActionDispatcher(client)
-    payload = {"request_id": "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0"}
-    with patch("node_agent.transport.action_dispatcher.collect_inventory", return_value={"hostname": "node"}) as collect:
-        asyncio.run(dispatcher.inventory_collect(payload))
-        asyncio.run(dispatcher.inventory_collect(payload))
-    collect.assert_called_once_with(client.current_config())
-    assert len(client.sent) == 2
-    assert all(item["data"]["result"] == {"hostname": "node"} for item in client.sent)
+    diag_handlers._INVENTORY_CACHE.clear()
+    cfg = {
+        "server": {"enable_SSL": True, "require_mtls": True, "client_token": "must-not-leak"},
+        "safe": {"inventory_collect": True, "network_diagnose": True, "private_value": "must-not-leak"},
+    }
+    ctx = RpcNodeContext(
+        config_getter=lambda: cfg,
+        token_getter=lambda: _TOKEN,
+        outbound=GrpcOutboundBridge(lambda: "node-1"),
+    )
+    handler = build_grpclib_mapping(lambda: ctx)[_METHOD].func
+    with patch("node_agent.rpc.handlers.diagnostics.collect_inventory", return_value={"hostname": "node"}) as collect:
+        for _ in range(2):
+            req = diagnostics_pb2.CollectInventoryRequest(request_id="5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0")
+            meta = generate_grpc_signature(_TOKEN, _METHOD, req.SerializeToString(deterministic=True))
+            stream = _UnaryStream(req, meta)
+            asyncio.run(handler(stream))
+            assert json_fallback_to_obj(stream.responses[0].result) == {"hostname": "node"}
+    collect.assert_called_once_with(cfg)

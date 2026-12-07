@@ -26,6 +26,17 @@ CONFIG_NAME="config.toml"
 BINARY_NAME="main"
 # 源码化运行入口模块；为兼容旧二进制模式保留 --binary-name
 ENTRYPOINT="-m node_agent"
+# mTLS gRPC 网关引导参数（可选；传入时自动写入 config.toml 的 [server] 段）
+BOOTSTRAP_TOKEN=""
+GATEWAY_ENDPOINT=""
+PANEL_HOST=""
+PANEL_PORT=""
+NODE_UUID=""
+NODE_NAME=""
+ENABLE_SSL="true"
+TLS_CA_FILE=""
+TLS_CLIENT_CERT_FILE=""
+TLS_CLIENT_KEY_FILE=""
 
 # ---- 日志 ----
 log() { printf '[install] %s\n' "$*" >&2; }
@@ -50,6 +61,16 @@ Usage: install.sh [options]
   --config-name NAME           配置文件名（默认 config.toml）
   --binary-name NAME           兼容旧二进制模式的入口名（默认 main，源码模式下不使用）
   --entrypoint ARGS            源码运行入口（默认 "-m node_agent"）
+  --bootstrap-token TOKEN      一次性节点 PKI 签发 bootstrap_token（写入 mTLS gRPC 配置）
+  --gateway-endpoint HOST:PORT Go 网关 mTLS gRPC 地址（例如 gateway.example.com:8443）
+  --panel-host HOST            Panel 控制面地址（仅生成初始 config.toml 时使用）
+  --panel-port PORT            Panel 控制面端口（默认 443）
+  --node-uuid UUID             节点 UUID（可选，自动从证书或配置推导）
+  --node-name NAME             节点名称（可选）
+  --enable-ssl true|false      Panel 控制面是否启用 HTTPS（默认 true）
+  --tls-ca-file PATH           节点信任的私有 CA PEM 路径（默认 data/pki/ca.crt）
+  --tls-client-cert-file PATH  节点 mTLS 客户端证书 PEM 路径（默认 data/pki/node.crt）
+  --tls-client-key-file PATH   节点 mTLS 客户端私钥 PEM 路径（默认 data/pki/node.key）
 EOF
 }
 
@@ -71,6 +92,16 @@ while [[ $# -gt 0 ]]; do
     --config-name) CONFIG_NAME="${2:-}"; shift 2 ;;
     --binary-name) BINARY_NAME="${2:-}"; shift 2 ;;
     --entrypoint) ENTRYPOINT="${2:-}"; shift 2 ;;
+    --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
+    --gateway-endpoint) GATEWAY_ENDPOINT="${2:-}"; shift 2 ;;
+    --panel-host) PANEL_HOST="${2:-}"; shift 2 ;;
+    --panel-port) PANEL_PORT="${2:-}"; shift 2 ;;
+    --node-uuid) NODE_UUID="${2:-}"; shift 2 ;;
+    --node-name) NODE_NAME="${2:-}"; shift 2 ;;
+    --enable-ssl) ENABLE_SSL="${2:-true}"; shift 2 ;;
+    --tls-ca-file) TLS_CA_FILE="${2:-}"; shift 2 ;;
+    --tls-client-cert-file) TLS_CLIENT_CERT_FILE="${2:-}"; shift 2 ;;
+    --tls-client-key-file) TLS_CLIENT_KEY_FILE="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unsupported argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -328,7 +359,138 @@ install_and_start_service() {
 }
 
 # ============================================================
-# 工具：SHA-256 校验
+# 工具：准备 mTLS gRPC 配置与 PKI 目录
+# ============================================================
+configure_mtls_grpc_config() {
+  local pki_dir="${INSTALL_DIR}/data/pki"
+  mkdir -p "$pki_dir"
+  chmod 0700 "${INSTALL_DIR}/data" "$pki_dir"
+
+  local default_ca="${pki_dir}/ca.crt"
+  local default_cert="${pki_dir}/node.crt"
+  local default_key="${pki_dir}/node.key"
+
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    if [[ -z "$BOOTSTRAP_TOKEN" && -z "$GATEWAY_ENDPOINT" ]]; then
+      die "配置文件不存在: $CONFIG_PATH（请通过 Panel SFTP 写入或传入 --bootstrap-token / --gateway-endpoint）"
+    fi
+    local panel_host_val="${PANEL_HOST:-127.0.0.1}"
+    local panel_port_val="${PANEL_PORT:-443}"
+    local enable_ssl_val="true"
+    [[ "${ENABLE_SSL,,}" == "false" || "$ENABLE_SSL" == "0" ]] && enable_ssl_val="false"
+    (
+      umask 077
+      cat > "$CONFIG_PATH" <<EOF
+[server]
+# Panel 控制面地址（用于 CA 发现与 mTLS 证书签发）
+server_host = "${panel_host_val}"
+server_port = ${panel_port_val}
+enable_SSL = ${enable_ssl_val}
+# Go 网关 mTLS HTTP/2 gRPC 端点（host:port）
+gateway_grpc_endpoint = "${GATEWAY_ENDPOINT}"
+node_uuid = "${NODE_UUID}"
+client_name = "${NODE_NAME:-node}"
+client_token = ""
+bootstrap_token = "${BOOTSTRAP_TOKEN}"
+require_mtls = true
+tls_ca_file = "${TLS_CA_FILE:-$default_ca}"
+tls_client_cert_file = "${TLS_CLIENT_CERT_FILE:-$default_cert}"
+tls_client_key_file = "${TLS_CLIENT_KEY_FILE:-$default_key}"
+re_connect = true
+
+[safe]
+execute_command = false
+connect_terminal = false
+download_file = false
+process_list = false
+process_kill = false
+load_plugins = false
+file_manager = false
+file_manager_read = true
+file_manager_write = false
+file_manager_delete = false
+file_manager_chmod = false
+file_manager_upload = false
+remote_desktop = false
+docker_manager = false
+EOF
+    )
+    return 0
+  fi
+
+  # 已有 config.toml 时按需注入或更新 mTLS gRPC 引导字段
+  if [[ -n "$BOOTSTRAP_TOKEN" || -n "$GATEWAY_ENDPOINT" || -n "$PANEL_HOST" || -n "$PANEL_PORT" || -n "$NODE_UUID" || -n "$NODE_NAME" || -n "$TLS_CA_FILE" || -n "$TLS_CLIENT_CERT_FILE" || -n "$TLS_CLIENT_KEY_FILE" ]]; then
+    TENON_CFG_PATH="$CONFIG_PATH" \
+    TENON_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
+    TENON_GATEWAY_ENDPOINT="$GATEWAY_ENDPOINT" \
+    TENON_PANEL_HOST="$PANEL_HOST" \
+    TENON_PANEL_PORT="$PANEL_PORT" \
+    TENON_NODE_UUID="$NODE_UUID" \
+    TENON_NODE_NAME="$NODE_NAME" \
+    TENON_TLS_CA_FILE="${TLS_CA_FILE:-$default_ca}" \
+    TENON_TLS_CERT_FILE="${TLS_CLIENT_CERT_FILE:-$default_cert}" \
+    TENON_TLS_KEY_FILE="${TLS_CLIENT_KEY_FILE:-$default_key}" \
+    "$VENV_PYTHON" - <<'PY'
+import json, os, re
+from pathlib import Path
+
+cfg_path = Path(os.environ["TENON_CFG_PATH"])
+raw = cfg_path.read_text(encoding="utf-8")
+
+updates = {}
+for env_key, toml_key, is_int in (
+    ("TENON_GATEWAY_ENDPOINT", "gateway_grpc_endpoint", False),
+    ("TENON_BOOTSTRAP_TOKEN", "bootstrap_token", False),
+    ("TENON_PANEL_HOST", "server_host", False),
+    ("TENON_PANEL_PORT", "server_port", True),
+    ("TENON_NODE_UUID", "node_uuid", False),
+    ("TENON_NODE_NAME", "client_name", False),
+):
+    val = os.environ.get(env_key, "").strip()
+    if val:
+        updates[toml_key] = int(val) if is_int else val
+
+if "gateway_grpc_endpoint" in updates or "bootstrap_token" in updates:
+    updates["require_mtls"] = True
+    for env_key, toml_key in (
+        ("TENON_TLS_CA_FILE", "tls_ca_file"),
+        ("TENON_TLS_CERT_FILE", "tls_client_cert_file"),
+        ("TENON_TLS_KEY_FILE", "tls_client_key_file"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val and not re.search(rf"(?m)^\s*{re.escape(toml_key)}\s*=", raw):
+            updates[toml_key] = val
+
+def format_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    return json.dumps(str(v))
+
+if "[server]" not in raw:
+    lines = ["[server]"] + [f"{k} = {format_val(v)}" for k, v in updates.items()]
+    raw = "\n".join(lines) + "\n\n" + raw
+else:
+    sec_match = re.search(r"(?ms)^\[server\]\s*\n(.*?)(?=^\[|\Z)", raw)
+    body = sec_match.group(1)
+    for k, v in updates.items():
+        pat = re.compile(rf"(?m)^(\s*{re.escape(k)}\s*=).*$")
+        if pat.search(body):
+            body = pat.sub(f"{k} = {format_val(v)}", body, count=1)
+        else:
+            if body and not body.endswith("\n"):
+                body += "\n"
+            body += f"{k} = {format_val(v)}\n"
+    raw = raw[:sec_match.start(1)] + body + raw[sec_match.end(1):]
+
+cfg_path.write_text(raw, encoding="utf-8")
+PY
+  fi
+}
+
+# ============================================================
+# 步骤 7：校验与准备配置文件
 # ============================================================
 verify_sha256() {
   local file="$1" expected="$2"
@@ -384,8 +546,8 @@ main() {
   log "步骤6: 部署源码包"
   deploy_source
 
-  log "步骤7: 校验配置文件存在"
-  [[ -f "$CONFIG_PATH" ]] || die "配置文件不存在: $CONFIG_PATH（应由 Panel 通过 SFTP 写入）"
+  log "步骤7: 校验并配置 mTLS gRPC 引导参数"
+  configure_mtls_grpc_config
   chmod 0600 "$CONFIG_PATH"
 
   log "步骤8: 探测 init 系统"

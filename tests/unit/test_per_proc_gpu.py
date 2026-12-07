@@ -96,7 +96,7 @@ class CgroupExtractionTests(unittest.TestCase):
 
 class NvmlAbsenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_enable_returns_disabled_when_pynvml_missing(self):
-        service = PerProcessGpuService(client=None, nvml_module=None)
+        service = PerProcessGpuService(nvml_module=None)
         with patch.dict("sys.modules", {"pynvml": None}):
             import builtins
             real_import = builtins.__import__
@@ -123,36 +123,19 @@ class NvmlAbsenceTests(unittest.IsolatedAsyncioTestCase):
             def nvmlShutdown(self):
                 return None
 
-        service = PerProcessGpuService(client=None, nvml_module=_FakeNvml())
+        service = PerProcessGpuService(nvml_module=_FakeNvml())
         result = await service.enable(sample_interval_seconds=5)
         self.assertFalse(result["enabled"])
         self.assertIn("no NVIDIA", result["reason"])
         await service.close()
 
 
-class BatchFlushTests(unittest.IsolatedAsyncioTestCase):
-    async def test_flush_invokes_batch_sender(self):
-        captured = []
+class DrainSamplesTests(unittest.IsolatedAsyncioTestCase):
+    """采样缓冲只由 TelemetryBatch 统一取走，不再保留独立批量上报通道。"""
 
-        async def fake_sender(payload):
-            captured.append(payload)
-
-        class _FakeNvml:
-            def nvmlInit(self):
-                return None
-
-            def nvmlDeviceGetCount(self):
-                return 0
-
-            def nvmlShutdown(self):
-                return None
-
-        service = PerProcessGpuService(
-            client=None,
-            nvml_module=_FakeNvml(),
-            batch_sender=fake_sender,
-        )
-        service._state.buffer.append({
+    @staticmethod
+    def _sample() -> dict:
+        return {
             "ts": 1,
             "accelerator_id": "GPU-x",
             "pid": 1,
@@ -163,12 +146,27 @@ class BatchFlushTests(unittest.IsolatedAsyncioTestCase):
             "enc_util_pct": 0.0,
             "dec_util_pct": 0.0,
             "job_id_hint": "",
-        })
-        async with service._lock:
-            await service._flush_locked()
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(len(captured[0]["samples"]), 1)
-        self.assertEqual(captured[0]["samples"][0]["process_start_time_ns"], 100)
+        }
+
+    async def test_drain_samples_returns_buffer_and_clears_it(self):
+        service = PerProcessGpuService()
+        service._state.buffer.append(self._sample())
+
+        samples = await service.drain_samples()
+
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0]["process_start_time_ns"], 100)
+        self.assertEqual(await service.drain_samples(), [])
+        await service.close()
+
+    async def test_disable_clears_buffered_samples(self):
+        service = PerProcessGpuService()
+        service._state.buffer.append(self._sample())
+
+        await service.disable()
+
+        self.assertEqual(len(service._state.buffer), 0)
+        self.assertEqual(await service.drain_samples(), [])
         await service.close()
 
 

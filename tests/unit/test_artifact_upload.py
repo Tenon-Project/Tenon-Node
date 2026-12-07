@@ -362,22 +362,14 @@ class TestArtifactUploadService(unittest.TestCase):
 
 class TestDispatcherWiring(unittest.TestCase):
     def test_dispatcher_handles_node_artifact_upload(self):
-        """Verify the dispatcher's action map text includes node:artifact_upload.
+        """Verify FileService/ArtifactUpload is registered in the frozen gRPC registry."""
+        from node_agent.rpc.bootstrap import get_registered_methods
 
-        We avoid constructing NodeActionDispatcher because unrelated P0-8
-        handlers may be missing at construction time; the registry test
-        below validates the action is in the source-of-truth map.
-        """
-        import inspect
-
-        try:
-            from node_agent.transport import action_dispatcher
-        except ModuleNotFoundError as exc:
-            self.skipTest(f"transport import requires extra deps: {exc}")
-
-        source = inspect.getsource(action_dispatcher)
-        self.assertIn('"node:artifact_upload"', source)
-        self.assertIn("self.artifact_upload", source)
+        methods = get_registered_methods()
+        method = "/tenon.node.v1.FileService/ArtifactUpload"
+        self.assertIn(method, methods)
+        self.assertTrue(methods[method].critical)
+        self.assertEqual(methods[method].safe_flag, "artifact_upload")
 
 
 if __name__ == "__main__":

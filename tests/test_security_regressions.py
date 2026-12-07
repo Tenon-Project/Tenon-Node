@@ -27,15 +27,17 @@ from utils.security import (
     validate_loopback_tcp_target,
 )
 from utils.signUtil import needs_signature
-from node_agent.protocol.signing import generate_signature
+from node_agent.gen.tenon_proto.tenon.node.v1 import command_pb2, node_control_pb2
+from node_agent.protocol.signing import generate_grpc_signature, generate_signature
+from node_agent.rpc.bootstrap import build_grpclib_mapping, get_registered_methods
+from node_agent.rpc.client_tunnel import NodeGrpcTunnelClient
+from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
+from node_agent.rpc.handlers.lifecycle import _validate_upgrade_request
 from node_agent.services.command import CommandService
 from node_agent.services.docker import DockerService
 from node_agent.services.remote_desktop import RemoteDesktopService
 from node_agent.services.terminal import TerminalService
 from node_agent.transport.connection_config import NodeConnectionConfig
-from node_agent.transport.action_dispatcher import NodeActionDispatcher
-from node_agent.transport.multi_channel_client import NodeMultiChannelClient
-from node_agent.transport.websocket_client import NodeWebSocketClient
 
 
 class _FakeResponse:
@@ -219,59 +221,54 @@ class ConfigRegressionTests(unittest.TestCase):
 
 class NodeUpgradeRegressionTests(unittest.TestCase):
     def test_node_upgrade_rejects_service_name_shell_injection(self):
-        from node_agent.transport.action_dispatcher import _parse_node_upgrade
-
-        payload = {
-            "request_id": "upgrade-1",
-            "version": "1.2.3",
-            "install_dir": "/opt/node-client",
-            "venv_dir": "/opt/node-client/venv",
-            "service_name": "node-client;touch /tmp/pwned",
-            "source_url": "https://93.184.216.34/source.tar.gz",
-            "source_sha256": "a" * 64,
-            "requirements_url": "https://93.184.216.34/requirements.txt",
-            "requirements_sha256": "b" * 64,
-        }
+        req = node_control_pb2.TriggerAgentUpgradeRequest(
+            request_id="upgrade-1",
+            version="1.2.3",
+            install_dir="/opt/node-client",
+            venv_dir="/opt/node-client/venv",
+            service_name="node-client;touch /tmp/pwned",
+            source_url="https://93.184.216.34/source.tar.gz",
+            source_sha256="a" * 64,
+            requirements_url="https://93.184.216.34/requirements.txt",
+            requirements_sha256="b" * 64,
+        )
 
         with self.assertRaises(ValueError):
-            _parse_node_upgrade(payload)
+            _validate_upgrade_request(req, config_getter=None)
 
     def test_node_upgrade_accepts_safe_systemd_instance_service_name(self):
-        from node_agent.transport.action_dispatcher import _parse_node_upgrade
-
-        parsed = _parse_node_upgrade({
-            "request_id": "upgrade-1",
-            "version": "1.2.3",
-            "install_dir": "/opt/node-client",
-            "venv_dir": "/opt/node-client/venv",
-            "service_name": "node-client@worker-1",
-            "source_url": "https://93.184.216.34/source.tar.gz",
-            "source_sha256": "a" * 64,
-            "requirements_url": "https://93.184.216.34/requirements.txt",
-            "requirements_sha256": "b" * 64,
-        })
+        req = node_control_pb2.TriggerAgentUpgradeRequest(
+            request_id="upgrade-1",
+            version="1.2.3",
+            install_dir="/opt/node-client",
+            venv_dir="/opt/node-client/venv",
+            service_name="node-client@worker-1",
+            source_url="https://93.184.216.34/source.tar.gz",
+            source_sha256="a" * 64,
+            requirements_url="https://93.184.216.34/requirements.txt",
+            requirements_sha256="b" * 64,
+        )
+        parsed = _validate_upgrade_request(req, config_getter=None)
 
         self.assertEqual(parsed["service_name"], "node-client@worker-1")
 
     def test_node_upgrade_private_artifact_requires_trusted_download_host(self):
-        from node_agent.transport.action_dispatcher import _parse_node_upgrade
-
-        payload = {
-            "request_id": "upgrade-1",
-            "version": "1.2.3",
-            "source_url": "https://10.20.30.40/source.tar.gz",
-            "source_sha256": "a" * 64,
-            "requirements_url": "https://10.20.30.40/requirements.txt",
-            "requirements_sha256": "b" * 64,
-        }
+        req = node_control_pb2.TriggerAgentUpgradeRequest(
+            request_id="upgrade-1",
+            version="1.2.3",
+            source_url="https://10.20.30.40/source.tar.gz",
+            source_sha256="a" * 64,
+            requirements_url="https://10.20.30.40/requirements.txt",
+            requirements_sha256="b" * 64,
+        )
         with self.assertRaises(SecurityError):
-            _parse_node_upgrade(payload, config_getter=lambda: {"safe": {"trusted_download_hosts": ""}})
+            _validate_upgrade_request(req, config_getter=lambda: {"safe": {"trusted_download_hosts": ""}})
 
-        parsed = _parse_node_upgrade(
-            payload,
+        parsed = _validate_upgrade_request(
+            req,
             config_getter=lambda: {"safe": {"trusted_download_hosts": "10.20.30.40"}},
         )
-        self.assertEqual(parsed["source_url"], payload["source_url"])
+        self.assertEqual(parsed["source_url"], req.source_url)
 
 
 class ExecuteRegressionTests(unittest.IsolatedAsyncioTestCase):
@@ -735,106 +732,72 @@ class StabilityRegressionTests(unittest.TestCase):
 
         self.assertTrue(_log_rotation(_Message(), _File()))
 
-    def test_websocket_reconnect_uses_exponential_backoff(self):
-        client = NodeWebSocketClient(session=None)
-        client._config_getter = lambda: {
-            "server": {
-                "reconnect_delay": 2,
-                "max_reconnect_delay": 5,
-            }
-        }
+    def test_tunnel_reconnect_uses_exponential_backoff(self):
+        client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {"client_name": "n1"}})
+        attempts = 0
+        sleeps = []
 
-        with patch("random.uniform", return_value=1.0):
-            self.assertEqual(client._consume_reconnect_delay(), 2)
-            self.assertEqual(client._consume_reconnect_delay(), 4)
-            self.assertEqual(client._consume_reconnect_delay(), 5)
-            self.assertEqual(client._consume_reconnect_delay(), 5)
-            client._reset_reconnect_backoff()
-            self.assertEqual(client._consume_reconnect_delay(), 2)
+        async def _fail_once():
+            nonlocal attempts
+            attempts += 1
+            if attempts >= 4:
+                client._closing = True
+                return
+            raise RuntimeError("transient tunnel error")
 
+        async def _fake_sleep(delay):
+            sleeps.append(delay)
 
-class MultiChannelAuthenticationRecoveryTests(unittest.IsolatedAsyncioTestCase):
-    """多通道连接必须在节点 JWT 失效后回到统一认证循环。"""
+        client.run_once = _fail_once
+        with patch("node_agent.rpc.client_tunnel.asyncio.sleep", side_effect=_fake_sleep):
+            asyncio.run(client.run_forever())
 
-    async def test_control_handshake_403_requests_full_reauthentication(self):
-        """403 握手不得继续复用旧 access token 做通道级重连。"""
-
-        class _RejectingContext:
-            async def __aenter__(self):
-                from multidict import CIMultiDict, CIMultiDictProxy
-                from yarl import URL
-
-                url = URL("ws://panel/ws/node/control")
-                raise aiohttp.WSServerHandshakeError(
-                    aiohttp.RequestInfo(
-                        url,
-                        "GET",
-                        CIMultiDictProxy(CIMultiDict()),
-                        url,
-                    ),
-                    (),
-                    status=403,
-                    message="Forbidden",
-                )
-
-            async def __aexit__(self, exc_type, exc, traceback):
-                return False
-
-        class _RejectingSession:
-            def ws_connect(self, *_args, **_kwargs):
-                return _RejectingContext()
-
-        client = NodeMultiChannelClient(_RejectingSession())
-        client._connection = NodeConnectionConfig(
-            ws_base_url="ws://panel/ws/node/node_client",
-            http_base_url="http://panel",
-            download_file_url="http://panel/api/files/node/download",
-            auth_path="http://panel/api/auth/nodeAuth",
-            auth_data={"node_name": "node-a", "signing_token": "secret"},
-        )
-        client._access_token = "expired-access-token"
-        sleep_calls: list[str] = []
-
-        async def _stop_after_sleep(channel: str) -> None:
-            sleep_calls.append(channel)
-            client._closing = True
-
-        client._sleep_before_reconnect = _stop_after_sleep
-
-        await client._run_channel("control")
-
-        reauth_required = getattr(client, "_reauth_required", None)
-        self.assertIsNotNone(reauth_required)
-        self.assertTrue(reauth_required.is_set())
-        self.assertEqual(sleep_calls, [])
-
-    async def test_control_auth_rejection_unblocks_channel_startup(self):
-        """control 尚未 ready 就触发重认证时，启动协程不得永久等待。"""
-        client = NodeMultiChannelClient(session=None)
-        client._reauth_required = asyncio.Event()
-
-        async def _reject_channel(_channel: str) -> None:
-            client._reauth_required.set()
-
-        client._run_channel = _reject_channel
-
-        await asyncio.wait_for(client._start_all_channels(), timeout=0.2)
+        self.assertEqual(sleeps, [2, 4, 8])
 
 
-class DispatcherStabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_handler_exception_does_not_force_reconnect(self):
-        async def _boom(payload):
+class TunnelStabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_handler_exception_maps_to_internal_grpc_error(self):
+        from grpclib.const import Cardinality, Status
+        from grpclib.exceptions import GRPCError
+        from node_agent.gen.tenon_proto.tenon.common.v1.common_pb2 import Ack
+        from node_agent.rpc.interceptors import wrap_endpoint_with_interceptors
+        from node_agent.rpc.registry import RpcEndpointSpec
+
+        async def _boom(_stream):
             raise RuntimeError("boom")
 
-        dispatcher = NodeActionDispatcher(client=object())
-        dispatcher.actions = {"test:boom": _boom}
+        spec = RpcEndpointSpec(
+            full_method="/tenon.node.v1.Test/Boom",
+            cardinality=Cardinality.UNARY_UNARY,
+            request_type=command_pb2.AbortShellRequest,
+            response_type=Ack,
+            handler=_boom,
+            critical=False,
+        )
+        ctx = RpcNodeContext(
+            config_getter=lambda: {},
+            token_getter=lambda: "tok",
+            outbound=GrpcOutboundBridge(lambda: "n1"),
+        )
+        wrapped = wrap_endpoint_with_interceptors(spec, lambda: ctx)
 
-        should_continue = await dispatcher.dispatch("test:boom", {}, {"action": "test:boom", "data": {}})
+        class _Stream:
+            metadata = {}
+            peer = None
+            deadline = None
+            user_agent = None
 
-        self.assertTrue(should_continue)
+            async def recv_message(self):
+                return command_pb2.AbortShellRequest()
 
-    async def test_execute_stop_dispatches_to_abort_command(self):
+        with self.assertRaises(GRPCError) as exc_ctx:
+            await wrapped(_Stream())
+        self.assertEqual(exc_ctx.exception.status, Status.INTERNAL)
+
+    async def test_abort_shell_rpc_dispatches_to_abort_command(self):
         task_uuid = "123e4567-e89b-12d3-a456-426614174000"
+        token = "test-node-token"
+        method = "/tenon.node.v1.CommandExecutionService/AbortShell"
 
         class _ShellExecute:
             def __init__(self):
@@ -846,38 +809,37 @@ class DispatcherStabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         class _Services:
             def __init__(self):
                 self.shell_execute = _ShellExecute()
+                self.exec_shell_single = None
 
-        class _Client:
-            def __init__(self):
-                self.services = _Services()
-                self.closed_codes = []
-
-            def safe_enabled(self, key, default=False):
-                return key == "execute_command"
-
-            def node_token(self):
-                return "test-node-token"
-
-            async def close_current_ws(self, code=None):
-                self.closed_codes.append(code)
-
-        client = _Client()
-        dispatcher = NodeActionDispatcher(client=client)
-        payload = {"task_uuid": task_uuid}
-
-        should_continue = await dispatcher.dispatch(
-            "execute:stop",
-            payload,
-            {
-                "action": "execute:stop",
-                "data": payload,
-                "_sign": generate_signature(client.node_token(), "execute:stop", payload),
-            },
+        services = _Services()
+        ctx = RpcNodeContext(
+            config_getter=lambda: {"safe": {"execute_command": True}},
+            token_getter=lambda: token,
+            outbound=GrpcOutboundBridge(lambda: "n1"),
+            services=services,
         )
+        handler = build_grpclib_mapping(lambda: ctx)[method].func
+        req = command_pb2.AbortShellRequest(task_uuid=task_uuid)
+        meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
 
-        self.assertTrue(should_continue)
-        self.assertEqual(client.closed_codes, [])
-        self.assertEqual(client.services.shell_execute.aborted, [task_uuid])
+        class _Stream:
+            def __init__(self):
+                self.metadata = meta
+                self.peer = None
+                self.deadline = None
+                self.user_agent = None
+                self.responses = []
+
+            async def recv_message(self):
+                return req
+
+            async def send_message(self, message, *, end=False):
+                self.responses.append(message)
+
+        stream = _Stream()
+        await handler(stream)
+        self.assertTrue(stream.responses[0].ok)
+        self.assertEqual(services.shell_execute.aborted, [task_uuid])
 
 
 if __name__ == "__main__":

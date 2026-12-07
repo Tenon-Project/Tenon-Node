@@ -32,8 +32,12 @@ _seen_nonces: OrderedDict[str, float] = OrderedDict()
 _seen_nonces_lock = threading.Lock()
 
 __all__ = [
+    "ALLOWED_TIME_DRIFT",
     "generate_signature",
     "verify_signature",
+    "generate_grpc_signature",
+    "verify_grpc_signature",
+    "validate_grpc_sign_headers",
     "needs_signature",
 ]
 
@@ -204,6 +208,89 @@ def verify_signature(token: str, action: str, payload: dict, sign_data: dict[str
         if not _claim_nonce(f"{action}:{nonce}:{signature}", now):
             return False
         _sweep_expired_nonces(now)
+        return True
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def generate_grpc_signature(
+    token: str,
+    full_method: str,
+    raw_wire_bytes: bytes,
+    *,
+    timestamp: str | None = None,
+    nonce: str | None = None,
+) -> dict[str, str]:
+    """为关键 gRPC 请求生成 HMAC-SHA512 签名头。
+
+    签名原文格式: ``"{full_method}:{ts}:{nonce}:{sha512_hex(raw_wire_bytes)}"``。
+    """
+    ts = str(time.time()) if timestamp is None else str(timestamp)
+    nonce_val = secrets.token_hex(16) if nonce is None else nonce
+    payload_hash = hashlib.sha512(raw_wire_bytes).hexdigest()
+    message = f"{full_method}:{ts}:{nonce_val}:{payload_hash}"
+    signature = hmac.new(
+        token.encode("utf-8"),
+        message.encode("utf-8"),
+        hashlib.sha512,
+    ).hexdigest()
+    return {
+        "x-tenon-sign-ts": ts,
+        "x-tenon-sign-nonce": nonce_val,
+        "x-tenon-sign-hmac": signature,
+    }
+
+
+def validate_grpc_sign_headers(
+    ts: str | None,
+    nonce: str | None,
+    signature: str | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """在流式帧到达前校验 gRPC 签名头字段是否齐全且时间戳在允许漂移窗口内。"""
+    if not (ts and nonce and signature):
+        return False
+    if not isinstance(ts, str) or not isinstance(nonce, str) or not isinstance(signature, str):
+        return False
+    try:
+        req_time = float(ts)
+    except (ValueError, TypeError):
+        return False
+    current = time.time() if now is None else now
+    return math.isfinite(req_time) and abs(current - req_time) <= ALLOWED_TIME_DRIFT
+
+
+def verify_grpc_signature(
+    token: str,
+    full_method: str,
+    raw_wire_bytes: bytes,
+    ts: str | None,
+    nonce: str | None,
+    signature: str | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """校验 gRPC critical RPC 签名并原子占用 nonce 防重放（±300s）。"""
+    try:
+        if not token or not full_method:
+            return False
+        current = time.time() if now is None else now
+        if not validate_grpc_sign_headers(ts, nonce, signature, now=current):
+            return False
+        assert ts is not None and nonce is not None and signature is not None
+        payload_hash = hashlib.sha512(raw_wire_bytes).hexdigest()
+        message = f"{full_method}:{ts}:{nonce}:{payload_hash}"
+        expected = hmac.new(
+            token.encode("utf-8"),
+            message.encode("utf-8"),
+            hashlib.sha512,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            return False
+        if not _claim_nonce(f"grpc:{full_method}:{nonce}:{signature}", current):
+            return False
+        _sweep_expired_nonces(current)
         return True
     except (ValueError, TypeError, KeyError):
         return False

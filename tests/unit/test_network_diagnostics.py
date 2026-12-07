@@ -3,24 +3,40 @@ import pytest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
+
+from node_agent.gen.tenon_proto.tenon.node.v1 import diagnostics_pb2
 from node_agent.protocol.actions import needs_signature
+from node_agent.protocol.signing import generate_grpc_signature
+from node_agent.rpc.bootstrap import build_grpclib_mapping, get_registered_methods
+from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext
 from node_agent.services.network_diagnostics import DiagnosticRequest, execute, validate_request
-from node_agent.transport.action_dispatcher import NodeActionDispatcher
 
 
-class _Client:
-    def __init__(self, enabled: bool):
-        self.enabled = enabled
-        self.sent: list[dict] = []
+class _UnaryStream:
+    def __init__(self, msg, metadata):
+        self._msg = msg
+        self.metadata = metadata
+        self.peer = None
+        self.deadline = None
+        self.user_agent = None
+        self.responses = []
 
-    def safe_enabled(self, key, default=False):
-        return self.enabled if key == "network_diagnose" else default
+    async def recv_message(self):
+        return self._msg
 
-    def current_config(self):
-        return {"safe": {}}
+    async def send_message(self, message, *, end=False):
+        self.responses.append(message)
 
-    async def websocket_send_json(self, value):
-        self.sent.append(value)
+    async def send_initial_metadata(self, *, metadata=None):
+        pass
+
+    async def send_trailing_metadata(self, *, status=Status.OK, status_message=None, metadata=None):
+        pass
+
+    async def cancel(self):
+        pass
 
 
 class _HeadSocket:
@@ -247,17 +263,23 @@ def test_time_diagnostic_degrades_to_unknown_when_local_status_command_fails():
 
 
 def test_network_action_is_signed_and_disabled_flag_never_performs_network_io():
+    method = "/tenon.node.v1.DiagnosticsService/NetworkDiagnose"
+    assert get_registered_methods()[method].critical is True
     assert needs_signature("node:network_diagnose")
-    assert needs_signature("panel:network_diagnose_result")
-    client = _Client(enabled=False)
-    dispatcher = NodeActionDispatcher(client)
-    asyncio.run(dispatcher.network_diagnose({
-        "request_id": "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0", "kind": "dns", "target": "example.com",
-    }))
-    assert client.sent == [{
-        "action": "panel:network_diagnose_result",
-        "data": {
-            "request_id": "5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0", "ok": False,
-            "error_code": "PERMISSION_DENIED", "error": "节点未启用网络诊断能力",
-        },
-    }]
+    token = "netdiag-token"
+    ctx = RpcNodeContext(
+        config_getter=lambda: {"safe": {"network_diagnose": False}},
+        token_getter=lambda: token,
+        outbound=GrpcOutboundBridge(lambda: "node-1"),
+    )
+    handler = build_grpclib_mapping(lambda: ctx)[method].func
+    req = diagnostics_pb2.NetworkDiagnoseRequest(
+        request_id="5e51c5ea-98d4-4c6a-bf98-a9d33a5b81a0",
+        kind="dns",
+        target="example.com",
+    )
+    meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
+    stream = _UnaryStream(req, meta)
+    with pytest.raises(GRPCError) as exc_info:
+        asyncio.run(handler(stream))
+    assert exc_info.value.status == Status.PERMISSION_DENIED

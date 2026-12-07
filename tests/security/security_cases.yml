@@ -26,15 +26,15 @@ mappings:
     attack_types: [command_injection, validation]
     matrix_refs: [node_gpu_health.closed_report]
   - test_id: tests.unit.test_gpu_health_action.test_collect_action_rejects_unknown_payload_fields
-    surfaces: [node, ws]
+    surfaces: [node, grpc]
     entrypoints:
-      - node_agent/transport/action_dispatcher.py:NodeActionDispatcher.gpu_health_collect
+      - node_agent/rpc/handlers/diagnostics.py:collect_gpu_health_rpc
     attack_types: [validation, command_injection]
     matrix_refs: [node_gpu_health.closed_report]
   - test_id: tests.unit.test_gpu_health_action.test_collect_action_refuses_when_safe_flag_is_disabled
-    surfaces: [node, ws]
+    surfaces: [node, grpc]
     entrypoints:
-      - node_agent/transport/action_dispatcher.py:NodeActionDispatcher.gpu_health_collect
+      - node_agent/rpc/handlers/diagnostics.py:collect_gpu_health_rpc
     attack_types: [privilege_escalation, validation]
     matrix_refs: [node_gpu_health.closed_report]
   - test_id: tests.security.test_release_build_context
@@ -50,13 +50,13 @@ mappings:
   - test_id: tests.unit.test_plugin_bundle_sync.test_sync_rejects_unknown_publisher_before_download
     surfaces: [plugin, node, supply_chain]
     entrypoints:
-      - node_agent/plugins/bundle_sync.py:PluginBundleSyncService
+      - node_agent/plugins/bundle_installer.py:NodePluginBundleInstaller
     attack_types: [signature_forgery, authentication_bypass]
     matrix_refs: [plugin_node_supply_chain.ed25519_mtls]
   - test_id: tests.unit.test_plugin_bundle_sync.test_installed_archive_tampering_is_rejected_on_reload
     surfaces: [plugin, node, supply_chain]
     entrypoints:
-      - node_agent/plugins/bundle_sync.py:PluginBundleSyncService
+      - node_agent/plugins/bundle_installer.py:NodePluginBundleInstaller
     attack_types: [tampering]
     matrix_refs: [plugin_node_supply_chain.ed25519_mtls]
   - test_id: tests.security.test_tls_client_security.test_artifact_context_does_not_load_node_client_identity
@@ -78,9 +78,9 @@ mappings:
     attack_types: [resource_exhaustion, availability]
     matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
   - test_id: tests.unit.test_plugin_action_registration.test_allows_multiple_system_managed_channels
-    surfaces: [plugin, node, ws]
+    surfaces: [plugin, node, grpc]
     entrypoints:
-      - node_agent/plugins/action_registry.py:PluginActionRegistry
+      - node_agent/rpc/registry.py:PluginActionRegistry
     attack_types: [validation, resource_exhaustion]
     matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
   - test_id: tests.security.test_plugin_runtime_capabilities_security.test_device_access_rejects_arbitrary_paths_and_unenumerated_devices
@@ -158,20 +158,20 @@ mappings:
     attack_types: [path_traversal, symlink_escape, privilege_escalation, validation, resource_exhaustion]
     matrix_refs: [plugin_node_runtime.sandbox_channels_logs]
   - test_id: tests.unit.test_connection_recovery.test_multi_channel_reauthenticates_before_reconnecting_with_expiring_token
-    surfaces: [node, ws]
+    surfaces: [node, grpc]
     entrypoints:
-      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+      - node_agent/rpc/client_tunnel.py:NodeGrpcTunnelClient
     attack_types: [authentication_bypass, availability]
     matrix_refs: [node_transport.multi_channel_reconnect]
   - test_id: tests.unit.test_connection_recovery.test_multi_channel_reconnect_delay_has_jitter
-    surfaces: [node, ws]
+    surfaces: [node, grpc]
     entrypoints:
-      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+      - node_agent/rpc/client_tunnel.py:NodeGrpcTunnelClient
     attack_types: [resource_exhaustion, availability]
     matrix_refs: [node_transport.multi_channel_reconnect]
   - test_id: tests.unit.test_connection_recovery.test_telemetry_waits_until_control_channel_is_ready
-    surfaces: [node, ws]
+    surfaces: [node, grpc]
     entrypoints:
-      - node_agent/transport/multi_channel_client.py:MultiChannelClient
+      - node_agent/rpc/client_tunnel.py:NodeGrpcTunnelClient
     attack_types: [race_condition, availability]
     matrix_refs: [node_transport.multi_channel_reconnect]

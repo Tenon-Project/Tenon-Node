@@ -128,16 +128,13 @@ class TestExecShellSingleService(unittest.TestCase):
 
 class TestDispatcherWiring(unittest.TestCase):
     def test_dispatcher_handles_node_exec_shell_single(self):
-        try:
-            from node_agent.transport.action_dispatcher import NodeActionDispatcher
-        except ModuleNotFoundError as exc:
-            self.skipTest(f"transport import requires extra deps: {exc}")
+        from node_agent.rpc.bootstrap import get_registered_methods
 
-        class _Client:
-            pass
-
-        dispatcher = NodeActionDispatcher(_Client())
-        self.assertIn("node:exec_shell_single", dispatcher.actions)
+        methods = get_registered_methods()
+        method = "/tenon.node.v1.CommandExecutionService/ExecShellSingle"
+        self.assertIn(method, methods)
+        self.assertTrue(methods[method].critical)
+        self.assertEqual(methods[method].safe_flag, "execute_command")
 
 
 if __name__ == "__main__":

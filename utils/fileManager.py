@@ -47,6 +47,16 @@ class FileManager:
         self.__access_token = access_token
         self.__safe_config_getter = safe_config_getter
 
+    def with_transport(self, ws) -> "FileManager":
+        """返回共享连接与配置、但使用指定请求级输出通道的副本。"""
+        return FileManager(
+            ws,
+            self.__session,
+            self.__download_api_base,
+            self.__access_token,
+            self.__safe_config_getter,
+        )
+
     async def list_dir(self, payload: dict):
         payload = payload if isinstance(payload, dict) else {}
         show_hidden = bool(payload.get("show_hidden", True))

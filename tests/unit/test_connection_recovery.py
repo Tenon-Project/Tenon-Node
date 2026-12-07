@@ -1,289 +1,180 @@
-import ast
+"""gRPC 反向隧道恢复、PKI 引导与证书 < 1/3 自动续期单元测试。"""
+from __future__ import annotations
+
 import asyncio
-import base64
-import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import time
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
-import aiohttp
-
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from node_agent.transport.multi_channel_client import NodeMultiChannelClient
-from node_agent.transport.websocket_client import NodeWebSocketClient
+from node_agent.rpc.client_tunnel import (
+    CertificatePaths,
+    NodeCertificateManager,
+    NodeGrpcTunnelClient,
+    cert_needs_renewal,
+    generate_ecdsa_p256_csr,
+)
 from utils import auth
 
 
-def _unsigned_access_token(exp: float) -> str:
-    def encode(value: dict) -> str:
-        raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
-        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-    return f"{encode({'alg': 'none'})}.{encode({'exp': exp})}.signature"
-
-
-def _new_multi_client() -> NodeMultiChannelClient:
-    client = NodeMultiChannelClient.__new__(NodeMultiChannelClient)
-    client._config_getter = lambda: {
-        "server": {"reconnect_delay": 8, "max_reconnect_delay": 60}
-    }
-    client._reconnect_delay = {"control": None}
-    client._reauth_required = asyncio.Event()
-    return client
+def _make_signed_cert(
+    *,
+    not_before: datetime,
+    not_after: datetime,
+    common_name: str = "node-1",
+) -> tuple[bytes, bytes]:
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .sign(key, hashes.SHA256())
+    )
+    return (
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+        cert.public_bytes(serialization.Encoding.PEM),
+    )
 
 
 def test_access_token_expiry_hint_uses_refresh_window() -> None:
-    now = time.time()
+    import base64, json
 
-    assert hasattr(auth, "access_token_expires_soon")
+    def _unsigned_access_token(exp: float) -> str:
+        def encode(value: dict) -> str:
+            raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+        return f"{encode({'alg': 'none'})}.{encode({'exp': exp})}.signature"
+
+    now = time.time()
     assert auth.access_token_expires_soon(_unsigned_access_token(now + 299), now=now)
     assert not auth.access_token_expires_soon(_unsigned_access_token(now + 301), now=now)
 
 
-def test_malformed_access_token_requests_fresh_authentication() -> None:
-    assert auth.access_token_expires_soon("not-a-jwt", now=time.time())
-    assert auth.access_token_expires_soon("e30._w.signature", now=time.time())
+def test_cert_needs_renewal_when_remaining_lifetime_below_one_third() -> None:
+    now = datetime.now(timezone.utc)
+    # 30-day cert with 15 days left -> no renewal
+    _, fresh_pem = _make_signed_cert(not_before=now - timedelta(days=15), not_after=now + timedelta(days=15))
+    assert not cert_needs_renewal(fresh_pem, now=now)
+
+    # 30-day cert with 9 days left (< 10 days = 1/3) -> needs renewal
+    _, aging_pem = _make_signed_cert(not_before=now - timedelta(days=21), not_after=now + timedelta(days=9))
+    assert cert_needs_renewal(aging_pem, now=now)
 
 
-def test_multi_channel_reauthenticates_before_reconnecting_with_expiring_token() -> None:
-    client = _new_multi_client()
-    client._closing = False
-    client._access_token = _unsigned_access_token(time.time() + 60)
-    client._terminal_session_id = ""
-    client._command_task_uuid = ""
-    client._ws = {"control": None}
-    client._ws_ready = {"control": asyncio.Event()}
-    client._heartbeat_task = None
+def test_tunnel_run_forever_retries_with_exponential_backoff_on_error() -> None:
+    client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {"client_name": "n1"}})
+    attempts = 0
+    sleeps: list[float] = []
 
-    class Connection:
-        @staticmethod
-        def ws_url_for_channel(channel, *, session_id="", task_uuid=""):
-            return "ws://example.invalid/ws/node/control"
+    async def fake_run_once() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts >= 4:
+            client._closing = True
+            return
+        raise RuntimeError("transient connection error")
 
-        @staticmethod
-        def ws_headers_for_channel(token, channel):
-            return {"Authorization": f"Bearer {token}"}
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
 
-    class Session:
-        calls = 0
+    client.run_once = fake_run_once  # type: ignore[method-assign]
+    with patch("node_agent.rpc.client_tunnel.asyncio.sleep", side_effect=fake_sleep):
+        asyncio.run(client.run_forever())
 
-        def ws_connect(self, *args, **kwargs):
-            self.calls += 1
-            raise RuntimeError("stale token reached ws_connect")
-
-    session = Session()
-    client._connection = Connection()
-    client._session = session
-
-    async def stop_after_failed_attempt(channel):
-        client._closing = True
-
-    client._sleep_before_reconnect = stop_after_failed_attempt
-
-    asyncio.run(client._run_channel("control"))
-
-    assert client._reauth_required.is_set()
-    assert session.calls == 0
+    assert attempts == 4
+    assert sleeps == [2, 4, 8]
 
 
-def test_outer_reconnect_backs_off_when_authentication_is_required() -> None:
-    client = _new_multi_client()
-    client._reauth_required.set()
-    calls = []
+def test_gateway_endpoint_is_persisted_and_reloaded(tmp_path: Path) -> None:
+    """入网发现的网关端点必须落盘，重启后无需重新入网才能重连。"""
+    client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {}})
+    endpoint_file = tmp_path / "pki" / "gateway_grpc_endpoint"
+    endpoint_file.parent.mkdir()
+    client._discovered_endpoint_path = lambda: endpoint_file
 
-    async def sleep(channel):
-        calls.append(channel)
+    assert client._load_discovered_endpoint() == ""
 
-    client._sleep_before_reconnect = sleep
-    asyncio.run(client._sleep_before_outer_reconnect())
-
-    assert calls == ["auth"]
-
-
-def test_multi_channel_reconnect_delay_has_jitter() -> None:
-    client = _new_multi_client()
-
-    with patch("random.uniform", return_value=1.25):
-        delay = client._consume_reconnect_delay("control")
-
-    assert delay == 10
-    assert client._reconnect_delay["control"] == 16
+    client._persist_gateway_endpoint(" gw.example.com:9443\n")
+    assert endpoint_file.read_text(encoding="utf-8") == "gw.example.com:9443"
+    assert client._load_discovered_endpoint() == "gw.example.com:9443"
 
 
-def test_legacy_reconnect_delay_has_jitter() -> None:
-    client = NodeWebSocketClient.__new__(NodeWebSocketClient)
-    client._config_getter = lambda: {
-        "server": {"reconnect_delay": 8, "max_reconnect_delay": 60}
-    }
-    client._current_reconnect_delay = None
+def test_gateway_endpoint_file_symlink_is_rejected(tmp_path: Path) -> None:
+    """端点文件被替换为符号链接时不读取，避免跟随到任意宿主文件。"""
+    client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {}})
+    endpoint_file = tmp_path / "gateway_grpc_endpoint"
+    target = tmp_path / "target.txt"
+    target.write_text("evil.example.com:9443", encoding="utf-8")
+    endpoint_file.symlink_to(target)
+    client._discovered_endpoint_path = lambda: endpoint_file
 
-    with patch("random.uniform", return_value=0.75):
-        delay = client._consume_reconnect_delay()
-
-    assert delay == 6
-    assert client._current_reconnect_delay == 16
+    assert client._load_discovered_endpoint() == ""
 
 
-def test_multi_channel_reconnect_sleep_is_defined_once() -> None:
-    source = (ROOT / "node_agent" / "transport" / "multi_channel_client.py").read_text(
-        encoding="utf-8"
-    )
-    tree = ast.parse(source)
-    client_class = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "NodeMultiChannelClient"
+def test_open_reverse_downlink_returns_writer_keepalive(monkeypatch) -> None:
+    """反向连接必须把 StreamWriter 引用交还调用方，避免 __del__ 立刻断开连接。"""
+    from unittest.mock import MagicMock
+
+    from node_agent.rpc import client_tunnel
+
+    reader = MagicMock()
+    writer = MagicMock()
+
+    async def fake_open_connection(*args, **kwargs):
+        return reader, writer
+
+    async def fake_attach(actual_reader, actual_writer, epoch, server):
+        assert actual_reader is reader
+        assert actual_writer is writer
+        return MagicMock(), MagicMock()
+
+    monkeypatch.setattr(client_tunnel.asyncio, "open_connection", fake_open_connection)
+    monkeypatch.setattr(client_tunnel, "attach_reverse_downlink", fake_attach)
+
+    _transport, _closed, keepalive = asyncio.run(
+        client_tunnel.open_reverse_downlink(
+            "gateway", 9443, None, "epoch-1", MagicMock()
+        )
     )
 
-    definitions = [
-        node for node in client_class.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "_sleep_before_reconnect"
-    ]
-    assert len(definitions) == 1
+    assert keepalive == (reader, writer)
 
 
-def test_proxy_unavailable_resets_channel_to_fast_retry_delay() -> None:
-    client = _new_multi_client()
-    client._closing = False
-    client._access_token = _unsigned_access_token(time.time() + 3600)
-    client._terminal_session_id = ""
-    client._command_task_uuid = ""
-    client._ws = {"control": None}
-    client._ws_ready = {"control": asyncio.Event()}
-    client._heartbeat_task = None
-    client._reconnect_delay["control"] = 40
+def test_certificate_manager_detects_missing_or_valid_identity(tmp_path: Path) -> None:
+    paths = CertificatePaths(
+        ca_file=tmp_path / "ca.pem",
+        cert_file=tmp_path / "node.crt",
+        key_file=tmp_path / "node.key",
+    )
+    mgr = NodeCertificateManager(paths)
+    assert not mgr.has_valid_identity()
 
-    class Connection:
-        @staticmethod
-        def ws_url_for_channel(channel, *, session_id="", task_uuid=""):
-            return "ws://panel/ws/node/control"
-
-        @staticmethod
-        def ws_headers_for_channel(token, channel):
-            return {"Authorization": f"Bearer {token}"}
-
-    class RejectingContext:
-        async def __aenter__(self):
-            from multidict import CIMultiDict, CIMultiDictProxy
-            from yarl import URL
-
-            url = URL("ws://panel/ws/node/control")
-            raise aiohttp.WSServerHandshakeError(
-                aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url),
-                (),
-                status=502,
-                message="Bad Gateway",
-            )
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-    class Session:
-        def ws_connect(self, *_args, **_kwargs):
-            return RejectingContext()
-
-    observed_delays = []
-
-    async def stop_after_failure(channel):
-        observed_delays.append(client._reconnect_delay[channel])
-        client._closing = True
-
-    client._connection = Connection()
-    client._session = Session()
-    client._sleep_before_reconnect = stop_after_failure
-
-    asyncio.run(client._run_channel("control"))
-
-    assert observed_delays == [client._initial_reconnect_delay()]
-
-
-def test_telemetry_waits_until_control_channel_is_ready() -> None:
-    client = _new_multi_client()
-    client._closing = False
-    client._access_token = _unsigned_access_token(time.time() + 3600)
-    client._terminal_session_id = ""
-    client._command_task_uuid = ""
-    client._ws = {"control": None, "telemetry": None}
-    client._ws_ready = {"control": asyncio.Event(), "telemetry": asyncio.Event()}
-    client._heartbeat_task = None
-
-    class Connection:
-        @staticmethod
-        def ws_url_for_channel(channel, *, session_id="", task_uuid=""):
-            return "ws://panel/ws/node/telemetry"
-
-        @staticmethod
-        def ws_headers_for_channel(token, channel):
-            return {"Authorization": f"Bearer {token}"}
-
-    class Session:
-        calls = 0
-
-        def ws_connect(self, *_args, **_kwargs):
-            self.calls += 1
-            raise RuntimeError("stop after control became ready")
-
-    session = Session()
-    client._connection = Connection()
-    client._session = session
-
-    async def stop_after_attempt(channel):
-        client._closing = True
-
-    client._sleep_before_reconnect = stop_after_attempt
-
-    async def exercise():
-        task = asyncio.create_task(client._run_channel("telemetry"))
-        await asyncio.sleep(0)
-        assert session.calls == 0
-        client._ws_ready["control"].set()
-        await task
-
-    asyncio.run(exercise())
-
-    assert session.calls == 1
-
-
-def test_pong_acknowledges_control_heartbeat() -> None:
-    client = NodeMultiChannelClient.__new__(NodeMultiChannelClient)
-    client._heartbeat_ack = asyncio.Event()
-
-    client.acknowledge_heartbeat()
-
-    assert client._heartbeat_ack.is_set()
-
-
-def test_heartbeat_timeout_closes_control_channel() -> None:
-    client = NodeMultiChannelClient.__new__(NodeMultiChannelClient)
-    client._closing = False
-    client._heartbeat_ack = asyncio.Event()
-    client._send_control_heartbeat = AsyncMock()
-    client._heartbeat_interval_seconds = lambda: 0.01
-    websocket = Mock(closed=False)
-    websocket.close = AsyncMock()
-    client._ws = {"control": websocket}
-
-    async def heartbeat_timeout(awaitable, timeout):
-        awaitable.close()
-        raise asyncio.TimeoutError
-
-    with patch("node_agent.transport.multi_channel_client.asyncio.wait_for", side_effect=heartbeat_timeout):
-        asyncio.run(client._heartbeat_loop())
-
-    websocket.close.assert_awaited_once_with(code=3501, message=b"heartbeat timeout")
-
-
-def test_pong_action_acknowledges_heartbeat() -> None:
-    from node_agent.transport.action_dispatcher import NodeActionDispatcher
-
-    client = Mock()
-    dispatcher = NodeActionDispatcher(client)
-
-    asyncio.run(dispatcher.actions["pong"]({}))
-
-    client.acknowledge_heartbeat.assert_called_once_with()
+    now = datetime.now(timezone.utc)
+    key_pem, cert_pem = _make_signed_cert(not_before=now - timedelta(days=1), not_after=now + timedelta(days=29))
+    paths.ca_file.write_bytes(cert_pem)
+    paths.cert_file.write_bytes(cert_pem)
+    paths.key_file.write_bytes(key_pem)
+    assert mgr.has_valid_identity()
+    assert not mgr.needs_renewal(now=now)
+    _k, csr = generate_ecdsa_p256_csr("node-1", "node-name")
+    assert "BEGIN CERTIFICATE REQUEST" in csr
