@@ -775,13 +775,13 @@ async def workspace_collect(stream: Any) -> None:
         "directory": req.directory,
         "files": [
             {
+                "index": index,
                 "path": f.path,
                 "presigned_url": f.presigned_url,
-                "presigned_headers": {kv.key: kv.value for kv in f.presigned_headers if kv.key},
+                "headers": {kv.key: kv.value for kv in f.presigned_headers if kv.key},
                 "max_size_bytes": int(f.max_size_bytes),
-                "checksum_algo": f.checksum_algo,
             }
-            for f in req.files
+            for index, f in enumerate(req.files)
         ],
     }
     res = await _run_docker_op(ctx, "workspace", "collect", payload)
