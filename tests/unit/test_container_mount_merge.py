@@ -16,7 +16,7 @@ def test_empty_volumes_do_not_clear_managed_workspace_mount(monkeypatch, tmp_pat
 
     service = DockerService(ws=None, safe_config_getter=lambda: {})
     payload = {
-        "image": "training-yolo-cpu:e2e",
+        "image": "example-workload:latest",
         "volumes": {},
         "mounts": [
             {"type": "managed_workspace", "source": "", "target": "/workspace", "mode": "rw"},
@@ -44,7 +44,7 @@ def test_managed_mounts_merge_with_explicit_volume(monkeypatch, tmp_path: Path):
 
     service = DockerService(ws=None, safe_config_getter=lambda: {})
     payload = {
-        "image": "training-yolo-cpu:e2e",
+        "image": "example-workload:latest",
         "volumes": {"/host/data": {"bind": "/data", "mode": "ro"}},
         "mounts": [{"type": "managed_workspace", "source": "", "target": "/workspace", "mode": "rw"}],
         "managed_workspace": {"workspace_id": "job-2", "writable_directories": [""]},
