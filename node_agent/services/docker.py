@@ -1498,12 +1498,20 @@ class DockerService:
                 device_requests = self._device_requests_from_gpus(value)
                 if device_requests:
                     kwargs.setdefault("device_requests", device_requests)
+            elif key == "volumes":
+                # 普通卷与托管挂载必须合并，不能因集合迭代顺序相互覆盖：
+                # Panel 总会携带空 volumes 字段，若它在 mounts 之后处理会清空
+                # 已解析的托管工作区绑定。
+                if isinstance(value, dict):
+                    kwargs["volumes"] = self._merge_volumes(kwargs.get("volumes"), value)
             elif key == "mounts":
-                volumes = self._mounts_to_volumes(value, payload)
-                if volumes:
-                    kwargs["volumes"] = self._merge_volumes(kwargs.get("volumes"), volumes)
+                continue
             else:
                 kwargs[key] = value
+        if merged.get("mounts") is not None:
+            volumes = self._mounts_to_volumes(merged["mounts"], payload)
+            if volumes:
+                kwargs["volumes"] = self._merge_volumes(kwargs.get("volumes"), volumes)
         kwargs.setdefault("detach", True)
         return kwargs
 
