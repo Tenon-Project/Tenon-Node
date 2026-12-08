@@ -124,7 +124,7 @@ async def test_reverse_h2_tunnel_unary_server_stream_and_bidi_stream(tmp_path) -
         lc_stub = NodeLifecycleControlServiceStub(channel)
         push_req = node_control_pb2.PushInitConfigRequest(
             init_config=NodeInitConfig(
-                heartbeat_time=20,
+                heartbeat_time=20_000,
                 upload_data_interval=10,
                 command_policy=CommandPolicy(disable_command_list="shutdown", strict=True),
             )
@@ -136,7 +136,7 @@ async def test_reverse_h2_tunnel_unary_server_stream_and_bidi_stream(tmp_path) -
         )
         ack = await lc_stub.PushInitConfig(push_req, metadata=push_meta)
         assert ack.ok is True
-        assert init_received[0]["heartbeat_time"] == 20
+        assert init_received[0]["heartbeat_time"] == 20_000
 
         # 2. Unary RPC: SystemManagementService/ProbeCapabilities
         mgmt_stub = SystemManagementServiceStub(channel)

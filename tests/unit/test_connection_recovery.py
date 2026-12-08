@@ -178,3 +178,23 @@ def test_certificate_manager_detects_missing_or_valid_identity(tmp_path: Path) -
     assert not mgr.needs_renewal(now=now)
     _k, csr = generate_ecdsa_p256_csr("node-1", "node-name")
     assert "BEGIN CERTIFICATE REQUEST" in csr
+
+
+def test_init_config_converts_heartbeat_ms_to_seconds() -> None:
+    """面板心跳间隔以毫秒下发，Runner 必须换算为秒并保持秒级下限。"""
+    client = NodeGrpcTunnelClient(
+        object(),
+        config_getter=lambda: {"server": {"node_uuid": "node-1", "client_token": "token"}},
+    )
+
+    asyncio.run(client._on_init_config({"heartbeat_time": 15_000, "upload_data_interval": 5}))
+    assert client._heartbeat_interval == 15
+
+    asyncio.run(client._on_init_config({"heartbeat_time": 3_000, "upload_data_interval": 5}))
+    assert client._heartbeat_interval == 5
+
+    asyncio.run(client._on_init_config({"heartbeat_time": 12_345, "upload_data_interval": 5}))
+    assert client._heartbeat_interval == 12, "毫秒换算必须向下取整到整秒"
+
+    asyncio.run(client._on_init_config({"heartbeat_time": 4_999, "upload_data_interval": 5}))
+    assert client._heartbeat_interval == 5, "不足一秒部分不得被当作额外心跳周期"

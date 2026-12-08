@@ -72,7 +72,7 @@ async def apply_init_config(ctx: RpcNodeContext, init_config: Any) -> None:
     if ctx.on_init_config is not None:
         await ctx.on_init_config(
             {
-                "heartbeat_time": coerce_int(getattr_safe_int(init_config.heartbeat_time), 30, minimum=5, maximum=3600),
+                "heartbeat_time": coerce_int(getattr_safe_int(init_config.heartbeat_time), 3000, minimum=1000, maximum=30_000),
                 "upload_data_interval": coerce_int(getattr_safe_int(init_config.upload_data_interval), 5, minimum=5, maximum=3600),
                 "command_policy": command_policy,
                 "tasks": [_task_spec_to_dict(t) for t in init_config.tasks],

@@ -814,7 +814,11 @@ class NodeGrpcTunnelClient:
         return self._ctx
 
     async def _on_init_config(self, cfg: dict[str, Any]) -> None:
-        self._heartbeat_interval = coerce_int(cfg.get("heartbeat_time"), 30, minimum=5, maximum=3600)
+        # 面板配置的心跳间隔单位是毫秒（1000-30000），Runner 内部 sleep 使用秒。
+        heartbeat_ms = coerce_int(
+            cfg.get("heartbeat_time"), 3000, minimum=1000, maximum=30_000,
+        )
+        self._heartbeat_interval = max(5, heartbeat_ms // 1000)
         self._telemetry_interval = coerce_int(cfg.get("upload_data_interval"), 5, minimum=5, maximum=3600)
 
     async def _on_disconnect(self, reason: str) -> None:

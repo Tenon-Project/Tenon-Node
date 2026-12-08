@@ -53,7 +53,11 @@ def _docker_result_response(
     operation: str,
     captured: dict[str, Any],
 ) -> docker_pb2.DockerResultResponse:
-    data_payload = captured.get("data") if isinstance(captured.get("data"), dict) else captured
+    data_payload = captured
+    if "ok" not in data_payload:
+        nested = captured.get("data")
+        if isinstance(nested, dict):
+            data_payload = nested
     ok = bool(data_payload.get("ok", False))
     result_body = data_payload.get("data") if "data" in data_payload else data_payload.get("result")
     return docker_pb2.DockerResultResponse(

@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import hashlib
 import os
+import stat
 from unittest.mock import AsyncMock
 
 import pytest
@@ -654,3 +655,40 @@ async def test_tar_dataset_volume_skips_symlink_members(
 
     assert not (staging / "evil-link").exists()
     assert (staging / "ok.txt").read_bytes() == b"fine"
+
+
+def test_remove_path_handles_readonly_dataset_tree(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """数据集树以只读权限交付后仍必须可被重试派发清理。"""
+    service = _service(monkeypatch, tmp_path)
+    target = tmp_path / "job-abc-001" / "datasets" / "version-1"
+    target.mkdir(parents=True)
+    sample = target / "sample.txt"
+    sample.write_text("payload", encoding="utf-8")
+    sample.chmod(0o400)
+    target.chmod(0o500)
+
+    service._remove_path(target)
+
+    assert not target.exists()
+
+
+def test_remove_path_keeps_shared_parent_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """清理只读子树不得把仍存活的共享父目录权限收窄。"""
+    service = _service(monkeypatch, tmp_path)
+    parent = tmp_path / "job-abc-001" / "datasets"
+    target = parent / "version-1"
+    target.mkdir(parents=True)
+    (target / "sample.txt").write_text("payload", encoding="utf-8")
+    target.chmod(0o500)
+    parent.chmod(0o750)
+
+    service._remove_path(target)
+
+    assert not target.exists()
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o750

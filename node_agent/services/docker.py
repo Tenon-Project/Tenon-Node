@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import time
@@ -858,10 +859,46 @@ class DockerService:
         base = _managed_workspace_root().resolve()
         if resolved != base and base not in resolved.parents:
             raise SecurityError('受控工作区路径越界')
+
+        def _restore_cleanup_permissions(target: str) -> None:
+            """恢复待删条目及其所在子目录的属主写权限。
+
+            只调整 ``resolved`` 内部的父目录；``resolved`` 自身的父目录属于
+            调用方共享空间，绝不能因为删除失败而被收窄权限。
+            """
+            entry = Path(target)
+            if not entry.is_symlink():
+                try:
+                    if entry.is_dir():
+                        os.chmod(entry, stat.S_IRWXU)
+                    elif entry.exists():
+                        os.chmod(entry, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError as exc:
+                    logger.warning(f"恢复清理目标权限失败 path={target}: {exc}")
+            parent = entry.parent
+            if parent == resolved or resolved in parent.parents:
+                try:
+                    os.chmod(parent, stat.S_IRWXU)
+                except OSError as exc:
+                    logger.warning(f"恢复清理目录权限失败 path={parent}: {exc}")
+
+        def _retry_writable(func, target, _exc_info):
+            """只读数据集树删除失败时恢复权限后重试，失败必须上抛。"""
+            _restore_cleanup_permissions(str(target))
+            try:
+                func(target)
+            except OSError as exc:
+                logger.warning(f"清理受控工作区失败 path={target}: {exc}")
+                raise
+
         if resolved.is_dir():
-            shutil.rmtree(resolved, ignore_errors=True)
+            shutil.rmtree(resolved, onerror=_retry_writable)
         elif resolved.exists():
-            resolved.unlink()
+            try:
+                resolved.unlink()
+            except PermissionError:
+                _restore_cleanup_permissions(str(resolved))
+                resolved.unlink()
 
     def _execute(self, resource: str, operation: str, payload: dict):
         dispatch = {

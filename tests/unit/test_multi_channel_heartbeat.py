@@ -29,14 +29,14 @@ def test_apply_init_config_forwards_command_policy_and_intervals() -> None:
         on_init_config=on_init,
     )
     init_cfg = lifecycle_pb2.NodeInitConfig(
-        heartbeat_time=15,
+        heartbeat_time=15_000,
         upload_data_interval=10,
         command_policy=common_pb2.CommandPolicy(disable_command_list="rm -rf", strict=True),
     )
     asyncio.run(apply_init_config(ctx, init_cfg))
     assert received == [
         {
-            "heartbeat_time": 15,
+            "heartbeat_time": 15_000,
             "upload_data_interval": 10,
             "command_policy": {
                 "disable_command_list": "rm -rf",

@@ -26,7 +26,7 @@ def test_grpc_protocol_version_and_capabilities() -> None:
 
 def test_grpc_tunnel_init_config_updates_intervals() -> None:
     client = NodeGrpcTunnelClient(session=None, config_getter=lambda: {"server": {"client_name": "n1"}})
-    asyncio.run(client._on_init_config({"heartbeat_time": 12, "upload_data_interval": 7}))
+    asyncio.run(client._on_init_config({"heartbeat_time": 12_000, "upload_data_interval": 7}))
     assert client._heartbeat_interval == 12
     assert client._telemetry_interval == 7
 
