@@ -131,7 +131,11 @@ async def upload_workload_files(root: Path, files: object, *, directory: str, co
             try:
                 with _open_regular_file(root, directory_parts + parts) as (stream, size):
                     if size > limit:
-                        receipts.append({'index': index, 'status': 'failed'})
+                        receipts.append({
+                            'index': index,
+                            'status': 'failed',
+                            'detail': f'文件大小 {size} 超过上限 {limit} 字节',
+                        })
                         continue
                     hasher = hashlib.sha256()
                     count = 0
@@ -152,8 +156,16 @@ async def upload_workload_files(root: Path, files: object, *, directory: str, co
                         if not 200 <= response.status < 300 or count != size:
                             raise RuntimeError(f'工作负载文件上传失败 HTTP {response.status}')
                     receipts.append({'index': index, 'status': 'uploaded', 'sha256': hasher.hexdigest(), 'size_bytes': size})
-            except FileNotFoundError:
-                receipts.append({'index': index, 'status': 'missing'})
-            except (SecurityError, OSError):
-                receipts.append({'index': index, 'status': 'failed'})
+            except FileNotFoundError as exc:
+                receipts.append({
+                    'index': index,
+                    'status': 'missing',
+                    'detail': str(exc)[:300] or '文件不存在',
+                })
+            except (SecurityError, OSError) as exc:
+                receipts.append({
+                    'index': index,
+                    'status': 'failed',
+                    'detail': str(exc)[:300] or type(exc).__name__,
+                })
     return receipts
