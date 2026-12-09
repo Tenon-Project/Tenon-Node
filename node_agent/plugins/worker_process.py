@@ -470,7 +470,30 @@ def _hand_over_plugin_data(policy: Mapping[str, object], plugin_root: Path) -> N
     data_root = node_root.joinpath("data", "plugin_runtime", plugin_root.name)
     if data_root.is_dir():
         candidates.append(data_root)
+    # 受管用户 home 根不在插件数据目录内，而是与其它插件共享的
+    # ``managed_users/<owner>`` 子目录。该目录通常由 root 创建，若不一并
+    # 交接给沙箱用户，降权后的插件调用 ensure_temporary_user 会因
+    # Permission denied 直接失败（venv 首次启动实测）。
+    managed_root = node_root.joinpath(
+        "data", "plugin_runtime", "managed_users", plugin_root.name,
+    )
+    try:
+        managed_root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        managed_root.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    if managed_root.is_dir():
+        candidates.append(managed_root)
     for target_root in candidates:
+        try:
+            root_stat = target_root.stat()
+            if root_stat.st_uid == account.pw_uid and root_stat.st_gid == group_id:
+                # 缓存目录可能包含数万个 venv 文件；每次插件启动都递归
+                # chown 会让握手超过 10s 超时。根目录已归属沙箱用户时，
+                # 说明之前已完成交接，跳过整树遍历。
+                continue
+        except OSError:
+            pass
         for current, dirnames, filenames in os.walk(target_root):
             paths = [Path(current)]
             paths.extend(Path(current).joinpath(name) for name in dirnames)
