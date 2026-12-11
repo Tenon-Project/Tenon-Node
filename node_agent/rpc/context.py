@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -171,6 +172,36 @@ class GrpcOutboundBridge:
         data = payload.get("data")
         body = data if isinstance(data, dict) else payload
         ev = self._base_event()
+
+        if raw_kind == "plugin:runtime_log":
+            ev.plugin_runtime_log.CopyFrom(
+                async_events_pb2.PluginRuntimeLogEvent(
+                    plugin_id=str(body.get("plugin_id") or ""),
+                    level=str(body.get("level") or "INFO"),
+                    event=str(body.get("event") or ""),
+                    message=str(body.get("message") or ""),
+                    sequence=int(body.get("sequence") or 0),
+                    timestamp=float(body.get("timestamp") or 0.0),
+                )
+            )
+            return ev
+
+        if raw_kind.startswith("plugin:"):
+            parts = raw_kind.split(":", 2)
+            if len(parts) != 3 or not parts[1] or not parts[2] or not isinstance(body, dict):
+                logger.warning("GrpcOutboundBridge dropped malformed plugin node event")
+                return None
+            payload_json = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            if len(payload_json.encode("utf-8")) > 1024 * 1024:
+                logger.warning("GrpcOutboundBridge dropped oversized plugin node event")
+                return None
+            ev.plugin_node_action.CopyFrom(
+                async_events_pb2.PluginNodeActionEvent(
+                    action=raw_kind,
+                    payload_json=payload_json,
+                )
+            )
+            return ev
 
         task_kind = {
             "task:process_start": "start",

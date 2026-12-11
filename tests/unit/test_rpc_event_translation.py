@@ -1,6 +1,8 @@
 """旧服务层 JSON 事件到 AsyncNodeEvent 的映射测试。"""
 from __future__ import annotations
 
+import json
+
 from node_agent.rpc.context import GrpcOutboundBridge
 
 
@@ -95,6 +97,41 @@ def test_legacy_per_proc_gpu_batch_is_dropped() -> None:
 
 def test_unknown_action_is_dropped_instead_of_node_message_fallback() -> None:
     assert _translate("panel:unknown_action", {"desc": "x"}) is None
+
+
+def test_plugin_node_actions_map_to_generic_event() -> None:
+    payload = {"request_id": "request-1", "job_id": "job-1", "status": "running"}
+    event = _translate("plugin:example-runner:state_changed", payload)
+
+    assert event is not None
+    assert event.WhichOneof("event") == "plugin_node_action"
+    assert event.plugin_node_action.action == "plugin:example-runner:state_changed"
+    assert json.loads(event.plugin_node_action.payload_json) == payload
+
+
+def test_plugin_runtime_log_maps_to_runtime_log_event() -> None:
+    payload = {
+        "plugin_id": "example-runner",
+        "level": "WARNING",
+        "event": "runtime",
+        "message": "runner is ready",
+        "sequence": 2,
+        "timestamp": 12.5,
+    }
+    event = _translate("plugin:runtime_log", payload)
+
+    assert event is not None
+    assert event.WhichOneof("event") == "plugin_runtime_log"
+    assert event.plugin_runtime_log.plugin_id == "example-runner"
+    assert event.plugin_runtime_log.level == "WARNING"
+    assert event.plugin_runtime_log.message == "runner is ready"
+    assert event.plugin_runtime_log.sequence == 2
+    assert event.plugin_runtime_log.timestamp == 12.5
+
+
+def test_malformed_or_oversized_plugin_node_actions_are_dropped() -> None:
+    assert _translate("plugin:missing-action", {}) is None
+    assert _translate("plugin:example-runner:output", {"output": "x" * (1024 * 1024)}) is None
 
 
 def test_explicit_node_message_still_maps() -> None:

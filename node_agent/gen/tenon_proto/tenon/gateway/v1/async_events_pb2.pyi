@@ -380,8 +380,16 @@ class DriftProbeResultEvent(_message.Message):
     timestamp: float
     def __init__(self, run_uuid: _Optional[str] = ..., request_id: _Optional[str] = ..., results: _Optional[_Iterable[_Union[DriftProbeItemResult, _Mapping]]] = ..., timestamp: _Optional[float] = ...) -> None: ...
 
+class PluginNodeActionEvent(_message.Message):
+    __slots__ = ("action", "payload_json")
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_JSON_FIELD_NUMBER: _ClassVar[int]
+    action: str
+    payload_json: str
+    def __init__(self, action: _Optional[str] = ..., payload_json: _Optional[str] = ...) -> None: ...
+
 class AsyncNodeEvent(_message.Message):
-    __slots__ = ("node_uuid", "event_id", "timestamp_ms", "system_maintenance_progress", "system_maintenance_result", "upgrade_status", "deploy_bundle_progress", "deploy_bundle_complete", "file_download_result", "task_process", "shell_single_output", "shell_single_completed", "command_async_output", "artifact_upload_result", "plugin_runtime_log", "node_message", "action_failed", "system_operation_result", "remote_desktop_status", "plugin_lifecycle", "drift_probe_result")
+    __slots__ = ("node_uuid", "event_id", "timestamp_ms", "system_maintenance_progress", "system_maintenance_result", "upgrade_status", "deploy_bundle_progress", "deploy_bundle_complete", "file_download_result", "task_process", "shell_single_output", "shell_single_completed", "command_async_output", "artifact_upload_result", "plugin_runtime_log", "node_message", "action_failed", "system_operation_result", "remote_desktop_status", "plugin_lifecycle", "drift_probe_result", "plugin_node_action")
     NODE_UUID_FIELD_NUMBER: _ClassVar[int]
     EVENT_ID_FIELD_NUMBER: _ClassVar[int]
     TIMESTAMP_MS_FIELD_NUMBER: _ClassVar[int]
@@ -403,6 +411,7 @@ class AsyncNodeEvent(_message.Message):
     REMOTE_DESKTOP_STATUS_FIELD_NUMBER: _ClassVar[int]
     PLUGIN_LIFECYCLE_FIELD_NUMBER: _ClassVar[int]
     DRIFT_PROBE_RESULT_FIELD_NUMBER: _ClassVar[int]
+    PLUGIN_NODE_ACTION_FIELD_NUMBER: _ClassVar[int]
     node_uuid: str
     event_id: str
     timestamp_ms: int
@@ -424,4 +433,5 @@ class AsyncNodeEvent(_message.Message):
     remote_desktop_status: RemoteDesktopStatusEvent
     plugin_lifecycle: PluginLifecycleEvent
     drift_probe_result: DriftProbeResultEvent
-    def __init__(self, node_uuid: _Optional[str] = ..., event_id: _Optional[str] = ..., timestamp_ms: _Optional[int] = ..., system_maintenance_progress: _Optional[_Union[SystemMaintenanceProgressEvent, _Mapping]] = ..., system_maintenance_result: _Optional[_Union[SystemMaintenanceResultEvent, _Mapping]] = ..., upgrade_status: _Optional[_Union[UpgradeStatusEvent, _Mapping]] = ..., deploy_bundle_progress: _Optional[_Union[DeployBundleProgressEvent, _Mapping]] = ..., deploy_bundle_complete: _Optional[_Union[DeployBundleCompleteEvent, _Mapping]] = ..., file_download_result: _Optional[_Union[FileDownloadResultEvent, _Mapping]] = ..., task_process: _Optional[_Union[TaskProcessEvent, _Mapping]] = ..., shell_single_output: _Optional[_Union[ShellSingleOutputEvent, _Mapping]] = ..., shell_single_completed: _Optional[_Union[ShellSingleCompletedEvent, _Mapping]] = ..., command_async_output: _Optional[_Union[CommandAsyncOutputEvent, _Mapping]] = ..., artifact_upload_result: _Optional[_Union[ArtifactUploadResultEvent, _Mapping]] = ..., plugin_runtime_log: _Optional[_Union[PluginRuntimeLogEvent, _Mapping]] = ..., node_message: _Optional[_Union[NodeMessageEvent, _Mapping]] = ..., action_failed: _Optional[_Union[ActionFailedEvent, _Mapping]] = ..., system_operation_result: _Optional[_Union[SystemOperationResultEvent, _Mapping]] = ..., remote_desktop_status: _Optional[_Union[RemoteDesktopStatusEvent, _Mapping]] = ..., plugin_lifecycle: _Optional[_Union[PluginLifecycleEvent, _Mapping]] = ..., drift_probe_result: _Optional[_Union[DriftProbeResultEvent, _Mapping]] = ...) -> None: ...
+    plugin_node_action: PluginNodeActionEvent
+    def __init__(self, node_uuid: _Optional[str] = ..., event_id: _Optional[str] = ..., timestamp_ms: _Optional[int] = ..., system_maintenance_progress: _Optional[_Union[SystemMaintenanceProgressEvent, _Mapping]] = ..., system_maintenance_result: _Optional[_Union[SystemMaintenanceResultEvent, _Mapping]] = ..., upgrade_status: _Optional[_Union[UpgradeStatusEvent, _Mapping]] = ..., deploy_bundle_progress: _Optional[_Union[DeployBundleProgressEvent, _Mapping]] = ..., deploy_bundle_complete: _Optional[_Union[DeployBundleCompleteEvent, _Mapping]] = ..., file_download_result: _Optional[_Union[FileDownloadResultEvent, _Mapping]] = ..., task_process: _Optional[_Union[TaskProcessEvent, _Mapping]] = ..., shell_single_output: _Optional[_Union[ShellSingleOutputEvent, _Mapping]] = ..., shell_single_completed: _Optional[_Union[ShellSingleCompletedEvent, _Mapping]] = ..., command_async_output: _Optional[_Union[CommandAsyncOutputEvent, _Mapping]] = ..., artifact_upload_result: _Optional[_Union[ArtifactUploadResultEvent, _Mapping]] = ..., plugin_runtime_log: _Optional[_Union[PluginRuntimeLogEvent, _Mapping]] = ..., node_message: _Optional[_Union[NodeMessageEvent, _Mapping]] = ..., action_failed: _Optional[_Union[ActionFailedEvent, _Mapping]] = ..., system_operation_result: _Optional[_Union[SystemOperationResultEvent, _Mapping]] = ..., remote_desktop_status: _Optional[_Union[RemoteDesktopStatusEvent, _Mapping]] = ..., plugin_lifecycle: _Optional[_Union[PluginLifecycleEvent, _Mapping]] = ..., drift_probe_result: _Optional[_Union[DriftProbeResultEvent, _Mapping]] = ..., plugin_node_action: _Optional[_Union[PluginNodeActionEvent, _Mapping]] = ...) -> None: ...
