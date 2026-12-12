@@ -331,6 +331,65 @@ class PluginActionRegistrationTests(unittest.TestCase):
             manager.unload_plugin(self.plugin_id)
             self.assertNotIn("plugin:sample-runtime:prepare", get_all_actions())
 
+    def test_duplicate_load_after_reconnect_preserves_registration(self) -> None:
+        """tunnel 重连触发重复加载时不得误注销仍在服务的旧注册。
+
+        client_tunnel 每次重连握手后都会调用 load_all_plugins；若已加载插件
+        被重复 load_plugin，注册冲突的异常清理曾把旧注册一并注销，使插件
+        action 从协议注册表消失、派发永久失联（孤儿 worker 仍在但不可达）。
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            plugins_root = Path(temporary_directory)
+            plugin_root = plugins_root / "sample_runtime"
+            plugin_root.mkdir()
+            (plugin_root / "plugin.json").write_text(
+                json.dumps({
+                    "id": self.plugin_id,
+                    "name": "Sample Runtime",
+                    "version": "1.0.0",
+                    "permissions": ["node.action"],
+                    "node_actions": [{
+                        "name": "prepare",
+                        "handler": "handle_prepare",
+                        "direction": "panel_to_node",
+                        "critical": True,
+                        "protocol_version": 2,
+                        "channel": "command",
+                        "timeout_seconds": 5,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            (plugin_root / "handler.py").write_text(
+                "from utils.plugin_manager import NodePluginBase\n"
+                "class SamplePlugin(NodePluginBase):\n"
+                "    async def handle_prepare(self, payload: dict):\n"
+                "        return payload\n",
+                encoding="utf-8",
+            )
+            manager = NodePluginManager()
+            manager._plugins_dir = str(plugins_root)
+            runtime_config = _sign_plugin_directory(plugin_root, self.plugin_id, "1.0.0")
+
+            # 首次加载（agent 启动路径）
+            manager.load_plugin("sample_runtime", config=lambda: runtime_config)
+            self.assertIn("plugin:sample-runtime:prepare", get_all_actions())
+            first_pid = manager.get_plugin(self.plugin_id).worker_pid
+            self.assertIsNotNone(first_pid)
+
+            # 模拟 tunnel 重连：load_all_plugins 再次调用 load_plugin
+            manager.load_all_plugins(config=lambda: runtime_config)
+            # 旧注册必须存活且仍路由到原 worker 进程
+            self.assertIn("plugin:sample-runtime:prepare", get_all_actions())
+            plugin = manager.get_plugin(self.plugin_id)
+            self.assertIsNotNone(plugin)
+            self.assertEqual(plugin.worker_pid, first_pid)
+            handled = asyncio.run(manager.handle_action("plugin:sample-runtime:prepare", {"value": 8}))
+            self.assertTrue(handled)
+
+            manager.unload_plugin(self.plugin_id)
+            self.assertNotIn("plugin:sample-runtime:prepare", get_all_actions())
+
 
 if __name__ == "__main__":
     unittest.main()

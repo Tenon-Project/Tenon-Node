@@ -1108,6 +1108,11 @@ class NodePluginManager:
             raise PermissionError("节点插件 manifest owner 与签名元数据不一致")
         if str(manifest.get('version') or '') != verified_bundle.version:
             raise PermissionError("节点插件 manifest version 与签名元数据不一致")
+        # 重连幂等：tunnel 每次重连握手后都会触发 load_all_plugins；已加载插件直接跳过，
+        # 否则重复注册抛冲突，异常清理会误注销仍在正常服务的旧注册，导致插件失联。
+        if plugin_id in self._plugins:
+            logger.info(f"节点插件 {plugin_id} 已加载，跳过重复加载")
+            return
         permissions = self._normalize_permissions(manifest.get('permissions', []), plugin_id)
         sandbox_disabled = bool(manifest.get('disable_sandbox', False))
 
@@ -1198,7 +1203,11 @@ class NodePluginManager:
             )
             supervisor.start()
         except Exception as e:
-            unregister_plugin_actions(plugin_id)
+            # 仅注销本次成功注册的 action：注册阶段若因「已注册」冲突失败，
+            # registered_actions 为空，此时注销会误删先前实例仍正常服务的旧注册，
+            # 导致插件 action 从协议注册表消失、派发永久失联。
+            if registered_actions:
+                unregister_plugin_actions(plugin_id)
             # 加载失败也必须从存储重载表注销：否则这个从未成功启动的实例
             # 会在切根时被刷新，并让活动排空把它的历史负载算成在跑。
             _unregister_runtime_for_data_root(runtime_port)
