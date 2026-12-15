@@ -34,11 +34,25 @@ class BoundedVolumeManager:
             raise SystemUserError("permission_denied", "配额恢复目录不能是链接")
         return state
 
+    def mount_warning(self) -> str:
+        if self.platform != "linux":
+            return ""
+        try:
+            status = Path("/proc/self/status").read_text(encoding="ascii", errors="replace")
+            for line in status.splitlines():
+                if line.startswith("CapEff:"):
+                    if not int(line.partition(":")[2].strip(), 16) & (1 << 21):
+                        return "节点缺少 CAP_SYS_ADMIN，无法挂载磁盘配额卷，请配置文件系统项目配额或改选节点"
+                    break
+        except (OSError, ValueError):
+            pass
+        return ""
+
     def available(self) -> bool:
         """检查平台原生镜像工具是否已安装。"""
         commands = {"macos": ("hdiutil",), "windows": ("diskpart.exe",), "linux": ("truncate", "mkfs.ext4", "mount", "umount")}
         required = commands.get(self.platform, ())
-        return bool(required) and all(shutil.which(command) for command in required)
+        return bool(required) and not self.mount_warning() and all(shutil.which(command) for command in required)
 
     @staticmethod
     def _run(argv: tuple[str, ...], *, input_text: str | None = None) -> bytes:
@@ -138,6 +152,39 @@ class BoundedVolumeManager:
         if os.path.ismount(path):
             raise SystemUserError("operation_failed", "配额卷仍被占用，稍后重试清理")
 
+    def _grow(self, state: Path, path: Path, data: dict[str, object], target: int) -> None:
+        """在卸载后的受管 ext4 镜像上扩容；失败后按记录继续，绝不缩小镜像。"""
+        previous = int(data["quota_bytes"])
+        if target <= previous:
+            raise SystemUserError("conflict", f"配额卷不支持自动缩容，请使用至少 {previous // 1024**2} MiB 或迁移到新目录")
+        if self.platform != "linux" or data["stage"] != "ready":
+            raise SystemUserError("conflict", "当前配额卷不支持自动扩容，请保留原配额或迁移到新目录")
+        if not all(shutil.which(command) for command in ("resize2fs", "e2fsck")):
+            raise SystemUserError("quota_unsupported", "扩容需要节点安装 e2fsprogs")
+        image = self._image(state)
+        unit = 1024**2
+        initial_size = max(16, previous // unit) * unit
+        target_size = max(16, target // unit) * unit
+        metadata = image.lstat()
+        expected = {initial_size, target_size} if data.get("grow_to") == target else {initial_size}
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size not in expected:
+            raise SystemUserError("conflict", "配额镜像与恢复记录不一致，请检查后重试")
+        self._detach(state, path)
+        data["grow_to"] = target
+        self._write(state, data)
+        self._run(("e2fsck", "-fp", str(image)))
+        with image.open("r+b") as stream:
+            current = os.fstat(stream.fileno())
+            if not os.path.samestat(current, metadata) or current.st_size not in expected:
+                raise SystemUserError("conflict", "配额镜像在扩容期间发生变化")
+            if current.st_size < target_size:
+                stream.truncate(target_size)
+                os.fsync(stream.fileno())
+        self._run(("resize2fs", str(image)))
+        data["quota_bytes"] = target
+        data.pop("grow_to")
+        self._write(state, data)
+
     def apply(self, path: Path, quota_bytes: int) -> None:
         """保留现有内容并迁入有容量上限的卷；中断后按日志继续。"""
         state = self._state(path)
@@ -150,8 +197,10 @@ class BoundedVolumeManager:
         backup = state / "source"
         if manifest.exists():
             data = self._read(state, path)
+            if "grow_to" in data:
+                self._grow(state, path, data, int(data["grow_to"]))
             if data.get("quota_bytes") != quota_bytes:
-                raise SystemUserError("conflict", "已有配额卷的容量不可在线修改")
+                self._grow(state, path, data, quota_bytes)
         else:
             metadata = path.stat()
             data = {"path": str(path.absolute()), "quota_bytes": quota_bytes, "stage": "new", "uid": metadata.st_uid, "gid": metadata.st_gid, "mode": metadata.st_mode & 0o777}
@@ -203,7 +252,7 @@ class BoundedVolumeManager:
                 state = self._state(path)
                 if manifest.parent != state:
                     raise SystemUserError("permission_denied", "配额卷恢复记录不匹配")
-                self.apply(path, int(data["quota_bytes"]))
+                self.apply(path, int(data.get("grow_to", data["quota_bytes"])))
 
     def release(self, root: Path) -> None:
         """删除范围内的受管卷；未完成迁移的原数据先恢复。"""

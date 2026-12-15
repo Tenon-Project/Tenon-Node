@@ -171,6 +171,14 @@ class TestConfigCommands(unittest.TestCase):
                                                    "--config", self.config_path])
         self.assertNotEqual(result.exit_code, 0)
 
+    def test_validate_invalid_node_uuid(self):
+        path = Path(self.config_path)
+        content = path.read_text(encoding="utf-8")
+        path.write_text(content.replace('node_uuid = ""', 'node_uuid = "gpu-node"'), encoding="utf-8")
+        result = self.runner.invoke(build_app(), ["config", "validate", "--config", self.config_path])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("server.node_uuid", result.output)
+
     def test_validate_empty_config_fails(self):
         result = self.runner.invoke(build_app(), ["config", "validate", "--config", self.config_path])
         # 模板里 client_name/client_token 为空，应校验失败
@@ -191,6 +199,7 @@ class TestConfigInitFresh(unittest.TestCase):
         self.assertTrue(os.path.exists(cfg))
         content = Path(cfg).read_text(encoding="utf-8")
         self.assertIn("[server]", content)
+        self.assertIn('node_uuid = ""', content)
         self.assertIn("[safe]", content)
         if os.name != "nt":
             mode = stat.S_IMODE(os.stat(cfg).st_mode)

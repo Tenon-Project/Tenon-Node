@@ -71,6 +71,20 @@ def runtime_port(tmp_path: Path):
         unregister_plugin_actions("sample-runtime")
 
 
+def test_existing_mount_is_not_recreated(runtime_port, monkeypatch):
+    port, _ = runtime_port
+    target = port.ensure_directory("workload", "job-1", "workspace")
+    mkdir = Path.mkdir
+
+    def guarded(path, *args, **kwargs):
+        if str(path) == target:
+            raise OSError(16, "busy")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", guarded)
+    assert port.ensure_directory("workload", "job-1", "workspace") == target
+
+
 def test_workspace_operations_are_owner_scoped(runtime_port) -> None:
     """工作区读写必须锁定到当前插件 owner 根目录。"""
     port, _websocket = runtime_port
@@ -235,8 +249,38 @@ class _ExitedProcess:
     pid = 987654321
     returncode = 7
 
-    async def communicate(self):
-        return b"", b"boom"
+    stdout = stderr = None
+
+    async def wait(self):
+        return self.returncode
+
+
+def test_output_is_visible_before_process_exit(runtime_port):
+    port, websocket = runtime_port
+
+    async def exercise():
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", "-c", "import sys;print('ready');sys.stdin.readline();print('done',file=sys.stderr)",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        task = asyncio.create_task(port._monitor_process(
+            workload_id="job-1", process=process, timeout_seconds=15,
+            output_action="output", state_action="state", event_context={"request_id": "test"},
+        ))
+        try:
+            for _ in range(200):
+                if websocket.messages:
+                    break
+                await asyncio.sleep(.02)
+            assert not task.done()
+            assert websocket.messages[0]["data"]["stream"] == "stdout"
+        finally:
+            process.stdin.close()
+            await task
+        assert websocket.messages[-2]["data"]["stream"] == "stderr"
+        assert websocket.messages[-1]["data"]["exit_code"] == 0
+
+    asyncio.run(exercise())
 
 
 def test_probe_preserves_terminal_exit_code_after_monitor_finishes(runtime_port) -> None:
@@ -316,6 +360,16 @@ def test_probe_reports_process_resource_fields(runtime_port, monkeypatch) -> Non
     second = asyncio.run(port.probe_process("job-resource", _ExitedProcess.pid))
     assert second["cpu_usage_pct"] == pytest.approx(50.0, rel=0.2)
     assert second["memory_used_bytes"] == 268_435_456
+
+
+def test_probe_untracked_missing_process_reports_lost(runtime_port, monkeypatch) -> None:
+    """E147：节点重启后内存态丢失且进程不存在时，probe 必须报 lost 而非 completed。"""
+    port, _websocket = runtime_port
+    monkeypatch.setattr(port, "_pid_is_running", lambda _pid: False)
+
+    result = asyncio.run(port.probe_process("job-lost", 987654321))
+    assert result["status"] == "lost"
+    assert result["exit_code"] is None
 
 
 def test_probe_rejects_foreign_workload_before_resource_sampling(runtime_port) -> None:

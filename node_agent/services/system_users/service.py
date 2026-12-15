@@ -481,6 +481,51 @@ class SystemUserService:
     # ---------------------------------------------------------------- 插件面
 
     @registry.serialized
+    def _restore_platform_account(self, record: ManagedUserRecord, owner: str, key: str) -> None:
+        backend = self._backend()
+        username = PLATFORM_USER_PREFIX + _hash12(f"{owner}:{key}")
+        home = self._data_root / MANAGED_HOME_DIRNAME / owner / key / "home"
+        if (
+            not isinstance(backend, backend_mod.LinuxBackend)
+            or record.kind != "platform" or "temp:platform" not in registry.split_tags(record.tags)
+            or record.username != username or record.group_name not in ("", username)
+            or record.active_refs or record.refs or self._account_has_processes(record)
+            or Path(record.home_path) != home or home.resolve() != home
+            or (home.exists() and not home.is_dir())
+            or _passwd_entry(username) is not None
+        ):
+            raise SystemUserError("conflict", "临时用户正在恢复或回收，请稍后重试")
+        require_protected_uid(record.uid, self._config.guard)
+        require_protected_uid(record.gid, self._config.guard)
+        import grp
+        import pwd
+
+        try:
+            pwd.getpwuid(record.uid)
+        except KeyError:
+            pass
+        else:
+            raise SystemUserError("conflict", "原临时用户 UID 已占用")
+        try:
+            group = grp.getgrgid(record.gid)
+        except KeyError:
+            self._raise_if_failed(
+                backend.run(("groupadd", "--gid", str(record.gid), username)), "恢复临时用户组失败",
+            )
+        else:
+            if group.gr_name != username or group.gr_mem:
+                raise SystemUserError("conflict", "原临时用户组已占用")
+        self._raise_if_failed(backend.run((
+            "useradd", "--no-create-home", "--no-user-group", "--uid", str(record.uid),
+            "--gid", str(record.gid), "--home-dir", str(home), "--shell", "/usr/sbin/nologin", username,
+        )), "恢复临时用户失败")
+        entry = _passwd_entry(username)
+        if entry is None or (entry.pw_uid, entry.pw_gid, entry.pw_dir) != (record.uid, record.gid, str(home)):
+            raise SystemUserError("conflict", "临时用户身份不匹配")
+        self._prepare_home(home, username, create_home=True, kind="platform")
+        record.status = "idle"
+        record.save(only=[ManagedUserRecord.status])
+
     def ensure_temporary_user(
         self,
         *,
@@ -501,6 +546,8 @@ class SystemUserService:
         with registry.lifecycle_lock():
             existing = registry.get_by_owner_key(owner, key)
             if existing is not None:
+                if existing.status == "orphan":
+                    self._restore_platform_account(existing, owner, key)
                 if existing.status not in {"active", "idle"}:
                     raise SystemUserError("conflict", "临时用户正在恢复或回收，请稍后重试")
                 if effective_quota:
@@ -532,8 +579,8 @@ class SystemUserService:
                 raise SystemUserError("conflict", "临时用户目录已存在，需先恢复或清理")
             if effective_quota and self._config.enforce_quota == "on":
                 capability = self._quota.detect(home)
-                if not capability.available and self._volumes.available():
-                    capability = QuotaCapability("bounded_volume", True)
+                if not capability.available:
+                    capability = self._volume_capability(capability)
                 decide(mode="on", quota_bytes=effective_quota, capability=capability, usage_bytes=None, action="创建临时用户")
             detail = self._create_account(
                 username=username,
@@ -1144,7 +1191,8 @@ class SystemUserService:
         ``0700``。两类都拒绝其他用户访问，不会放宽成 0755 那种跨用户泄漏。
         """
         try:
-            home.mkdir(parents=True, exist_ok=True)
+            if not home.is_dir():
+                home.mkdir(parents=True, exist_ok=True)
             if not create_home:
                 return
             entry = _passwd_entry(username)
@@ -1263,6 +1311,12 @@ class SystemUserService:
             "status": record.status,
         }
 
+    def _volume_capability(self, unavailable: QuotaCapability) -> QuotaCapability:
+        if self._volumes.available():
+            return QuotaCapability("bounded_volume", True)
+        reason = self._volumes.mount_warning()
+        return QuotaCapability("none", False, reason) if reason else unavailable
+
     def _apply_quota(self, home: Path, quota_bytes: int, *, action: str) -> QuotaDecision:
         """探测并应用 project quota，按模式决定失败语义。"""
         if quota_bytes <= 0:
@@ -1284,9 +1338,10 @@ class SystemUserService:
             applied = self._quota.apply(home, project_id=project_id, quota_bytes=quota_bytes)
             if not applied.available:
                 capability = applied
-        if not capability.available and self._volumes.available():
-            self._volumes.apply(home, quota_bytes)
-            capability = QuotaCapability("bounded_volume", True)
+        if not capability.available:
+            capability = self._volume_capability(capability)
+            if capability.available:
+                self._volumes.apply(home, quota_bytes)
         return decide(
             mode=self._config.enforce_quota,
             quota_bytes=quota_bytes,
@@ -1304,9 +1359,10 @@ class SystemUserService:
         if path.is_symlink() or not resolved.is_dir() or self._data_root.resolve() not in resolved.parents:
             raise SystemUserError("permission_denied", "工作目录必须位于受管数据根内")
         capability = self._quota.apply(resolved, project_id=_project_id_for(resolved), quota_bytes=quota_bytes)
-        if not capability.available and self._volumes.available():
-            self._volumes.apply(resolved, quota_bytes)
-            capability = QuotaCapability("bounded_volume", True)
+        if not capability.available:
+            capability = self._volume_capability(capability)
+            if capability.available:
+                self._volumes.apply(resolved, quota_bytes)
         decision = decide(mode="on", quota_bytes=quota_bytes, capability=capability, usage_bytes=None, action="启动工作负载")
         return decision.to_data()
 

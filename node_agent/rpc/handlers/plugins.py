@@ -192,7 +192,7 @@ async def _invoke_plugin_core(
     "Invoke",
     critical=True,
     safe_flag="load_plugins",
-    timeout_seconds=60.0,
+    timeout_seconds=3600.0,
 )
 async def invoke_plugin(stream: Any) -> None:
     req: plugin_pb2.PluginInvokeRequest = await stream.recv_message()

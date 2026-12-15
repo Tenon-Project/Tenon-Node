@@ -31,6 +31,14 @@ def _fake_psutil() -> SimpleNamespace:
 def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
     disk_io = AsyncMock(return_value={"read": 11, "write": 22})
     net_io = AsyncMock(return_value={"eth0": {"sent": 33, "recv": 44}})
+    from utils import node
+
+    csv = "\n".join(
+        f"{i}, GPU-{i}, Tesla V100-SXM2-16GB, 0, 0, 16160, 0, 42, 30"
+        for i in range(1, 5)
+    )
+    with patch.object(node, "_run_command", return_value=csv):
+        v100s = node._collect_nvidia_accelerators()
     accelerators = AsyncMock(
         return_value=[
             {
@@ -46,7 +54,9 @@ def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
                 "temperature": 60.0,
                 "power": 25.0,
                 "source": "nvml",
-            }
+            },
+            *v100s,
+            {"uuid": "GPU-5", "index": 5, "memory": None},
         ]
     )
     process_samples = [
@@ -87,6 +97,14 @@ def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
     assert [core.core_index for core in batch.cpu_cores] == [0, 1]
     assert batch.networks[0].port_name == "eth0"
     assert batch.accelerators[0].accelerator_id == "GPU-0"
+    assert batch.accelerators[0].memory_total == 8192
+    assert len(batch.accelerators) == 6
+    for i, v100 in enumerate(batch.accelerators[1:5], 1):
+        assert v100.accelerator_id == f"GPU-{i}" and v100.device_index == i
+        assert v100.has_memory_total and v100.memory_total == 16160 * 1024**2
+        assert v100.has_memory_used and v100.memory_used == 0
+        assert v100.has_memory_usage and v100.memory_usage == 0
+    assert not batch.accelerators[5].has_memory_total
     assert len(batch.accelerator_processes) == 1
     process = batch.accelerator_processes[0]
     assert process.ts_ms == 1_700_000_000_123

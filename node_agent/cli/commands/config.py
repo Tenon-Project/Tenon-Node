@@ -11,6 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import typer
 
@@ -59,6 +60,7 @@ server_port = 8080
 enable_SSL = true
 # 客户端名称（请替换为面板创建节点时生成的名称）
 client_name = ""
+node_uuid = ""
 # 客户端Token（请替换为面板创建节点时生成的Token，禁止提交真实Token）
 client_token = ""
 # 强制要求节点客户端证书（启用前必须配置证书和私钥）
@@ -249,6 +251,11 @@ def validate(
         problems.append("server.server_port 为空")
     if not server.get("client_name"):
         problems.append("server.client_name 为空（节点未注册）")
+    if server.get("node_uuid") or server.get("require_mtls"):
+        try:
+            UUID(str(server.get("node_uuid") or server.get("client_name") or "").strip())
+        except ValueError:
+            problems.append("server.node_uuid 需要填写面板分配的节点 UUID")
     if not server.get("client_token"):
         problems.append("server.client_token 为空（节点未注册）")
     safe = raw.get("safe")
@@ -277,7 +284,7 @@ def init(
     _atomic_write(config_path, _DEFAULT_CONFIG_TEMPLATE)
     harden_config_permissions(config_path)
     typer.secho(f"已生成默认配置: {config_path}", fg=typer.colors.GREEN)
-    typer.echo("请编辑文件填入 server_host/server_port/client_name/client_token 后重启节点。")
+    typer.echo("请编辑文件填入 server_host/server_port/client_name/node_uuid/client_token 后重启节点。")
 
 
 # ----------------- 内部工具 -----------------

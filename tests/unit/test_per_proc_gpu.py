@@ -169,6 +169,46 @@ class DrainSamplesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await service.drain_samples(), [])
         await service.close()
 
+    async def test_sample_once_counts_and_warns_when_proc_pid_not_visible(self):
+        class _FakeProc:
+            pid = 999999
+            usedGpuMemory = 1024
+
+        class _FakeNvml:
+            def nvmlDeviceGetCount(self):
+                return 1
+
+            def nvmlDeviceGetHandleByIndex(self, index):
+                return object()
+
+            def nvmlDeviceGetUUID(self, handle):
+                return b"GPU-1234"
+
+            def nvmlDeviceGetComputeRunningProcesses(self, handle):
+                return [_FakeProc()]
+
+            def nvmlDeviceGetProcessUtilization(self, handle, since):
+                return []
+
+        now = [1000.0]
+        service = PerProcessGpuService(nvml_module=_FakeNvml(), time_func=lambda: now[0])
+        with patch(
+            "node_agent.services.per_proc_gpu._read_process_start_time_ns",
+            side_effect=FileNotFoundError("/proc/999999/stat"),
+        ), patch("node_agent.services.per_proc_gpu.logger.warning") as warn_mock:
+            await service._sample_once()
+            # 同一 60 秒窗口内不再刷屏告警，但丢弃计数继续累加
+            now[0] = 1010.0
+            await service._sample_once()
+            # 超过 60 秒窗口后再次告警
+            now[0] = 1065.0
+            await service._sample_once()
+
+        self.assertEqual(service.diagnostics()["dropped_proc_visibility"], 3)
+        self.assertEqual(warn_mock.call_count, 2)
+        self.assertIn("--pid=host", warn_mock.call_args_list[0].args[0])
+        await service.close()
+
 
 class ActionRegistryTests(unittest.TestCase):
     def test_per_proc_gpu_actions_registered_and_critical(self):

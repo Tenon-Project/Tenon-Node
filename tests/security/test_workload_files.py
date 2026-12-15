@@ -12,6 +12,38 @@ def test_workload_files_reject_ambiguous_paths(path):
         _path(path)
 
 
+def test_output_listing_is_scoped_and_does_not_follow_links(tmp_path):
+    from node_agent.services.workload_files import _list_output_files
+
+    assert _list_output_files(tmp_path, ("out",)) == []
+    directory = tmp_path / "out" / "run"
+    directory.mkdir(parents=True)
+    (directory / "metric").write_bytes(b"123")
+    (directory / "link").symlink_to(tmp_path, target_is_directory=True)
+    assert _list_output_files(tmp_path, ("out",)) == [{"path": "run/metric", "size_bytes": 3}]
+    with pytest.raises(OSError):
+        _list_output_files(tmp_path, ("out", "run", "link"))
+
+
+def test_output_directory_pattern_requires_one_real_directory(tmp_path):
+    from node_agent.services.workload_files import _output_path
+
+    parts = _output_path("run_*/best.pt")
+    (tmp_path / "run_link").symlink_to(tmp_path.parent, target_is_directory=True)
+    with pytest.raises(FileNotFoundError), _open_regular_file(tmp_path, parts):
+        pytest.fail("link matched")
+    (tmp_path / "run_001").mkdir()
+    (tmp_path / "run_001/best.pt").write_bytes(b"model")
+    with _open_regular_file(tmp_path, parts) as (stream, size):
+        assert size == 5 and stream.read() == b"model"
+    (tmp_path / "run_002").mkdir()
+    with pytest.raises(SecurityError), _open_regular_file(tmp_path, parts):
+        pytest.fail("ambiguous match")
+    for value in ("../*/best.pt", "run_*/*.pt", "run_*/../file", "**/best.pt"):
+        with pytest.raises(SecurityError):
+            _output_path(value)
+
+
 def test_workload_file_opens_only_regular_files_without_links(tmp_path):
     root = tmp_path / "workload"
     outputs = root / "outputs"

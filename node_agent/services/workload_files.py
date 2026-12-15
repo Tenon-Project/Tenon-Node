@@ -32,12 +32,43 @@ def _path(value: object) -> tuple[str, ...]:
     return parts
 
 
+def _output_path(value: object) -> tuple[str, ...]:
+    if isinstance(value, str) and "*" in value:
+        if value.count("*") != 1 or "*" in value.split("/")[-1]:
+            raise SecurityError("只允许在单层输出目录中使用一个通配符")
+        _path(value.replace("*", "x"))
+        return tuple(value.split("/"))
+    return _path(value)
+
+
+def _unique_directory(parent: int, pattern: str) -> str:
+    prefix, suffix = pattern.split("*")
+    match = None
+    with os.scandir(parent) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 4096:
+                raise SecurityError("输出目录条目过多，请指定完整路径")
+            name = entry.name
+            if name.startswith(".") or len(name) < len(prefix) + len(suffix):
+                continue
+            if not name.startswith(prefix) or not name.endswith(suffix) or not entry.is_dir(follow_symlinks=False):
+                continue
+            if match is not None:
+                raise SecurityError("输出目录匹配不唯一，请指定完整路径")
+            match = name
+    if match is None:
+        raise FileNotFoundError("未找到匹配的输出目录")
+    return match
+
+
 @contextmanager
 def _open_regular_file(root: Path, parts: tuple[str, ...]):
     directories = []
     try:
         directories.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
         for part in parts[:-1]:
+            if "*" in part:
+                part = _unique_directory(directories[-1], part)
             directories.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directories[-1]))
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directories[-1])
         with os.fdopen(fd, 'rb') as stream:
@@ -48,6 +79,49 @@ def _open_regular_file(root: Path, parts: tuple[str, ...]):
     finally:
         for directory in reversed(directories):
             os.close(directory)
+
+
+def _list_output_files(root: Path, parts: tuple[str, ...]) -> list[dict]:
+    result = []
+    seen = 0
+
+    def scan(parent: int, prefix: str, depth: int) -> None:
+        nonlocal seen
+        with os.scandir(parent) as entries:
+            for item in entries:
+                seen += 1
+                if seen > 4096:
+                    raise SecurityError('输出目录条目过多')
+                if item.name.startswith('.') or item.is_symlink():
+                    continue
+                relative = prefix + item.name
+                _path(relative)
+                if depth < 4 and item.is_dir(follow_symlinks=False):
+                    child = os.open(item.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                    try:
+                        scan(child, relative + '/', depth + 1)
+                    finally:
+                        os.close(child)
+                elif item.is_file(follow_symlinks=False):
+                    metadata = item.stat(follow_symlinks=False)
+                    if metadata.st_nlink == 1 and stat.S_ISREG(metadata.st_mode):
+                        if len(result) >= _MAX_FILES:
+                            raise SecurityError('输出目录文件数超限')
+                        result.append({'path': relative, 'size_bytes': metadata.st_size})
+
+    descriptors = []
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        descriptors.append(os.open(root, flags))
+        for part in parts:
+            descriptors.append(os.open(part, flags, dir_fd=descriptors[-1]))
+        scan(descriptors[-1], '', 0)
+    except FileNotFoundError:
+        return []
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+    return result
 
 
 def _session(config_getter):
@@ -115,10 +189,12 @@ async def download_workload_files(root: Path, files: object, *, config_getter=No
 async def upload_workload_files(root: Path, files: object, *, directory: str, config_getter=None) -> list[dict]:
     entries = _items(files, {'index', 'path', 'max_size_bytes', 'presigned_url', 'headers'})
     directory_parts = _path(directory)
+    if not entries:
+        return await asyncio.to_thread(_list_output_files, root, directory_parts)
     receipts = []
     async with _session(config_getter) as session:
         for index, entry in enumerate(entries):
-            parts = _path(entry['path'])
+            parts = _output_path(entry['path'])
             limit = entry['max_size_bytes']
             headers = entry['headers']
             if (

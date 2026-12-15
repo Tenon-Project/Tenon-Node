@@ -324,11 +324,20 @@ def test_managed_mount_uses_host_data_root_when_configured(
     assert list(volumes) == ["/var/lib/tenon/node-data/managed_workloads/job-abc/outputs"]
 
 
+@pytest.mark.parametrize("host_root", ["", "relative", "/srv/../etc"])
+def test_container_mount_requires_host_mapping(monkeypatch, tmp_path, host_root):
+    service = _mapping_service(tmp_path, host_root)
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: True))
+    with pytest.raises(SecurityError, match="host_data_root"):
+        service._resolve_host_mount_path(tmp_path)
+
+
 def test_managed_mount_keeps_container_path_without_host_data_root(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """裸机节点不配置映射时行为不变，避免给既有部署引入路径改写。"""
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: False))
     container_root = tmp_path / "container-data"
     workspace = container_root / "managed_workloads" / "job-abc"
     (workspace / "outputs").mkdir(parents=True)

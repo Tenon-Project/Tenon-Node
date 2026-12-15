@@ -20,6 +20,45 @@ def _idle(service, *, age: int = 1000) -> object:
     return R.create_record(username="smu-abc", kind="platform", tags="temp:platform", owner_plugin_id="owner-a", external_key="user-a", home_path=str(home), uid=1500, gid=1500, status="idle", last_active_at=time.time() - age * 3600)
 
 
+def test_restore_missing_platform_account(service, isolated_db, monkeypatch):
+    import grp
+    import pwd
+    from types import SimpleNamespace
+    from node_agent.services.system_users import service as users
+
+    record = _idle(service)
+    record.username = users.PLATFORM_USER_PREFIX + users._hash12("owner-a:user-a")
+    record.status = "orphan"
+    record.active_refs = 1
+    record.save()
+    calls = []
+    backend = users.backend_mod.LinuxBackend()
+    monkeypatch.setattr(service, "_backend", lambda: backend)
+    monkeypatch.setattr(service, "_account_has_processes", lambda row: False)
+    monkeypatch.setattr(service, "_prepare_home", lambda *a, **kw: None)
+    def missing(_):
+        raise KeyError
+    monkeypatch.setattr(pwd, "getpwuid", missing)
+    monkeypatch.setattr(grp, "getgrgid", missing)
+    monkeypatch.setattr(users, "_passwd_entry", lambda name: SimpleNamespace(
+        pw_uid=1500, pw_gid=1500, pw_dir=record.home_path) if "useradd" in calls else None)
+    def run(argv):
+        calls.append(argv[0])
+        return users.backend_mod.CommandOutcome(ok=True)
+    monkeypatch.setattr(backend, "run", run)
+    args = dict(owner_plugin_id="owner-a", external_key="user-a", acquire_ref="job-a")
+    with pytest.raises(SystemUserError):
+        service.ensure_temporary_user(**args)
+    assert not calls
+    record.active_refs = 0
+    record.save()
+    service.ensure_temporary_user(**args)
+    service.ensure_temporary_user(**args)
+    assert calls == ["groupadd", "useradd"]
+    assert R.get_by_username(record.username).active_refs == 1
+    assert (Path(record.home_path) / "checkpoint").read_text() == "retained data"
+
+
 def test_gc_rereads_after_a_new_reference(service, isolated_db, monkeypatch) -> None:
     """快照之后获得引用的账户不能被旧快照回收。"""
     record = _idle(service)
@@ -105,6 +144,21 @@ def test_failed_compensation_remains_registered(service, isolated_db, monkeypatc
         service.ensure_temporary_user(owner_plugin_id="owner-a", external_key="user-a")
     backend.fail.clear()
     assert service.cleanup_temporary_user(owner_plugin_id="owner-a", external_key="user-a")["status"] == "cleaned"
+
+
+def test_missing_mount_capability_only_blocks_volume_fallback(service, isolated_db, monkeypatch):
+    workspace = service._data_root / "owner-a" / "workload" / "job-b" / "workspace"
+    workspace.mkdir(parents=True)
+    service._volumes.platform = "linux"
+    original = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path, **kw:
+                        "CapEff:\ta80425fb" if str(path) == "/proc/self/status" else original(path, **kw))
+    monkeypatch.setattr(service._volumes, "apply", lambda *args: pytest.fail("unexpected volume creation"))
+    monkeypatch.setattr(service._quota, "apply", lambda *a, **k: QuotaCapability("none", False))
+    with pytest.raises(SystemUserError, match="CAP_SYS_ADMIN"):
+        service.enforce_workload_quota(workspace, quota_bytes=128 * 1024**2)
+    monkeypatch.setattr(service._quota, "apply", lambda *a, **k: QuotaCapability("xfs", True))
+    assert service.enforce_workload_quota(workspace, quota_bytes=128 * 1024**2)["enforced"]
 
 
 def test_workload_quota_is_applied_and_not_downgraded(service, isolated_db, monkeypatch) -> None:

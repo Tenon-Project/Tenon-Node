@@ -124,6 +124,7 @@ server_port = 8080
 enable_SSL = true
 # 客户端名称
 client_name = "client"
+node_uuid = ""
 # 客户端Token(需与客户端名称对应，请勿提交真实Token)
 client_token = ""
 # 强制要求节点客户端证书（启用前必须配置证书和私钥）

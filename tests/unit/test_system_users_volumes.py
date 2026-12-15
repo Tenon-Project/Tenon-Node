@@ -52,6 +52,37 @@ def test_volume_copy_keeps_existing_data_and_limit(volume) -> None:
     assert (path / "checkpoint").read_text() == "new progress"
 
 
+def test_linux_growth_resumes_without_recreating_image(volume, monkeypatch) -> None:
+    manager, path, mounts = volume
+    manager.platform = "linux"
+    unit = 1024**2
+    manager.apply(path, 16 * unit)
+    state = manager._state(path)
+    image = manager._image(state)
+    with image.open("r+b") as stream:
+        stream.truncate(16 * unit)
+    monkeypatch.setattr(shutil, "which", lambda command: command)
+    commands = []
+
+    def run(argv):
+        commands.append(argv[0])
+        if commands == ["e2fsck", "resize2fs"]:
+            raise SystemUserError("operation_failed", "interrupted")
+
+    monkeypatch.setattr(manager, "_run", run)
+    with pytest.raises(SystemUserError, match="interrupted"):
+        manager.apply(path, 32 * unit)
+    assert path not in mounts and manager._read(state, path)["grow_to"] == 32 * unit
+    manager.restore_all()
+    assert path in mounts and manager._read(state, path)["quota_bytes"] == 32 * unit
+    assert commands == ["e2fsck", "resize2fs"] * 2
+    with pytest.raises(SystemUserError, match="缩容"):
+        manager.apply(path, 16 * unit)
+    assert image.stat().st_size == 32 * unit
+    with image.open("rb") as stream:
+        assert stream.read(5) == b"image"
+
+
 def test_interrupted_copy_preserves_original_for_cleanup(volume, monkeypatch) -> None:
     """迁移失败后原数据仍有恢复副本，清理能还原未完成的迁移。"""
     manager, path, mounts = volume
@@ -71,6 +102,29 @@ def test_interrupted_copy_preserves_original_for_cleanup(volume, monkeypatch) ->
     assert (path / "checkpoint").read_text() == "important data"
     assert not (path / "partial").exists()
     assert not state.exists() and not mounts
+
+
+def test_linux_workload_release_retries_busy_mount_once_detached(volume, monkeypatch) -> None:
+    manager, path, mounts = volume
+    manager.platform = "linux"
+    manager.apply(path, 128 * 1024**2)
+    state = manager._state(path)
+    calls = []
+
+    def run(command):
+        calls.append(command)
+        if len(calls) == 2:
+            mounts.remove(path)
+
+    monkeypatch.setattr(manager, "_run", run)
+    monkeypatch.setattr(manager, "_detach", BoundedVolumeManager._detach.__get__(manager))
+    with pytest.raises(SystemUserError, match="配额卷仍被占用"):
+        manager.release(path.parent)
+    assert manager._image(state).exists()
+    manager.release(path.parent)
+    manager.release(path.parent)
+    assert calls == [("umount", "--", str(path))] * 2
+    assert not state.exists()
 
 
 def test_detach_failure_keeps_volume_record(volume, monkeypatch) -> None:

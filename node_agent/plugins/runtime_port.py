@@ -1,6 +1,8 @@
 """节点插件通用受控工作区、制品与进程运行时 Port。"""
 from __future__ import annotations
 
+import logging
+
 import asyncio
 import base64
 import contextlib
@@ -396,7 +398,8 @@ class NodePluginRuntimePort:
                         marker, scope, resource_id, resource_root,
                     )
             else:
-                resource_root.mkdir(parents=True, exist_ok=True)
+                if not resource_root.is_dir():
+                    resource_root.mkdir(parents=True, exist_ok=True)
                 with resource_lock(resource_root):
                     self._refuse_if_being_reclaimed(scope, resource_id)
                     marker_inode = self._create_writing_marker(
@@ -610,7 +613,8 @@ class NodePluginRuntimePort:
         # 轮 MAJOR-7 指出自查漏了它；它同样是落盘路径）。
         with self._resource_write_guard(scope, resource_id):
             target = self._resolve(scope, resource_id, relative_path)
-            target.mkdir(parents=True, exist_ok=True)
+            if not target.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
             return str(target)
 
     def exists(self, scope: str, resource_id: str, relative_path: str = "") -> bool:
@@ -1296,7 +1300,8 @@ class NodePluginRuntimePort:
         arguments = self._validate_argv(argv)
         self._validate_process_executable(arguments[0])
         working_directory = self._resolve("workload", workload_id, cwd)
-        working_directory.mkdir(parents=True, exist_ok=True)
+        if not working_directory.is_dir():
+            working_directory.mkdir(parents=True, exist_ok=True)
         process_env = self._validate_env(env)
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
             raise ValueError("timeout_seconds 必须是正整数")
@@ -1655,7 +1660,7 @@ class NodePluginRuntimePort:
         running = await asyncio.to_thread(self._pid_is_running, int(pid))
         return {
             "pid": int(pid),
-            "status": "running" if running else "completed",
+            "status": "running" if running else "lost",
             "exit_code": None,
             # 非本运行时拥有的进程不采集资源，避免越权读取其他工作负载。
             "cpu_usage_pct": None,
@@ -2066,6 +2071,31 @@ class NodePluginRuntimePort:
             })
             await self._websocket.websocket_send_json({"action": full_action, "data": data})
 
+    async def _stream_process_output(self, process, action, context) -> None:
+        async def forward(stream, reader):
+            sequence = 0
+            while chunk := await reader.read(_OUTPUT_CHUNK_BYTES):
+                data = dict(context)
+                data.update(stream=stream, seq=sequence, bytes_b64=base64.b64encode(chunk).decode("ascii"))
+                try:
+                    await asyncio.wait_for(
+                        self._websocket.websocket_send_json({"action": action, "data": data}), timeout=10,
+                    )
+                except Exception as exc:
+                    if sequence == 0 or sequence % 128 == 0:
+                        logging.getLogger(__name__).warning("进程输出传递失败 stream=%s error=%s", stream, type(exc).__name__)
+                sequence += 1
+
+        tasks = [asyncio.create_task(forward(name, reader)) for name, reader in (
+            ("stdout", process.stdout), ("stderr", process.stderr),
+        ) if reader is not None]
+        try:
+            await asyncio.gather(process.wait(), *tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _monitor_process(
         self,
         *,
@@ -2085,7 +2115,10 @@ class NodePluginRuntimePort:
         tracked_pid = process_id if process_id is not None else process.pid
         try:
             try:
-                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+                await asyncio.wait_for(
+                    self._stream_process_output(process, output_action, event_context),
+                    timeout=timeout_seconds,
+                )
             except asyncio.TimeoutError:
                 timed_out = True
                 if systemd_unit:
@@ -2093,10 +2126,7 @@ class NodePluginRuntimePort:
                 await self._terminate_process(process)
                 if native:
                     await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id, owner_plugin_id=self._plugin_id)
-                stdout, stderr = await process.communicate()
             finished_at = time.time()
-            await self._emit_output(output_action, event_context, "stdout", stdout)
-            await self._emit_output(output_action, event_context, "stderr", stderr)
             data = dict(event_context)
             data.update({
                 "workload_id": workload_id,

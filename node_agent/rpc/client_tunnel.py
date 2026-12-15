@@ -507,10 +507,14 @@ async def open_reverse_downlink(
     conn_kwargs: dict[str, Any] = {"ssl": ssl_ctx}
     if ssl_ctx is not None and server_hostname:
         conn_kwargs["server_hostname"] = server_hostname
-    reader, writer = await asyncio.open_connection(host, port, **conn_kwargs)
-    transport, closed_event = await attach_reverse_downlink(
-        reader, writer, conn_epoch, server
-    )
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, **conn_kwargs), timeout=30)
+    try:
+        transport, closed_event = await attach_reverse_downlink(
+            reader, writer, conn_epoch, server
+        )
+    except BaseException:
+        writer.close()
+        raise
     return transport, closed_event, (reader, writer)
 
 
@@ -643,6 +647,12 @@ async def _collect_telemetry_batch_proto(
     for acc in accelerators_raw or ():
         if not isinstance(acc, dict):
             continue
+        memory = acc.get("memory")
+        if not isinstance(memory, dict):
+            memory = {}
+        memory_total = memory.get("total", acc.get("memory_total"))
+        memory_used = memory.get("used", acc.get("memory_used"))
+        memory_usage = memory.get("usage", acc.get("memory_usage"))
         acc_samples.append(
             telemetry_pb2.AcceleratorSample(
                 ts_ms=now_ms,
@@ -652,16 +662,16 @@ async def _collect_telemetry_batch_proto(
                 name=str(acc.get("name") or ""),
                 device_index=int(acc.get("index") or 0),
                 usage=float(acc.get("usage") or 0.0),
-                memory_total=int(acc.get("memory_total") or 0),
-                memory_used=int(acc.get("memory_used") or 0),
-                memory_usage=float(acc.get("memory_usage") or 0.0),
+                memory_total=int(memory_total or 0),
+                memory_used=int(memory_used or 0),
+                memory_usage=float(memory_usage or 0.0),
                 temperature=float(acc.get("temperature") or 0.0),
                 power=float(acc.get("power") or 0.0),
                 source=str(acc.get("source") or ""),
                 has_usage=acc.get("usage") is not None,
-                has_memory_total=acc.get("memory_total") is not None,
-                has_memory_used=acc.get("memory_used") is not None,
-                has_memory_usage=acc.get("memory_usage") is not None,
+                has_memory_total=memory_total is not None,
+                has_memory_used=memory_used is not None,
+                has_memory_usage=memory_usage is not None,
                 has_temperature=acc.get("temperature") is not None,
                 has_power=acc.get("power") is not None,
             )
@@ -903,7 +913,7 @@ class NodeGrpcTunnelClient:
                 safe_flags=safe_flags,
                 timestamp_ms=int(time.time() * 1000),
             )
-            async with lifecycle_stub.Handshake.open() as hs_stream:
+            async with lifecycle_stub.Handshake.open(timeout=30) as hs_stream:
                 await hs_stream.send_message(hs_req, end=True)
                 await hs_stream.recv_initial_metadata()
                 meta = hs_stream.initial_metadata or {}
@@ -930,13 +940,10 @@ class NodeGrpcTunnelClient:
 
             # keepalive（reader/writer）必须活到连接结束，否则 StreamWriter.__del__
             # 会在函数返回时立即关闭已交给 grpclib 服务端的反向连接。
-            downlink_transport, downlink_closed, _downlink_keepalive = await open_reverse_downlink(
-                host,
-                port,
-                mtls_ctx,
-                conn_epoch,
-                grpc_server,
-                server_hostname=host if check_hostname else None,
+            downlink_transport, downlink_closed, _downlink_keepalive = await asyncio.wait_for(
+                open_reverse_downlink(host, port, mtls_ctx, conn_epoch, grpc_server,
+                                      server_hostname=host if check_hostname else None),
+                timeout=45,
             )
 
             tasks = {
@@ -954,6 +961,8 @@ class NodeGrpcTunnelClient:
             }
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for finished in done:
+                if finished.cancelled():
+                    raise ConnectionError("隧道子任务已取消")
                 exc = finished.exception()
                 if exc is not None:
                     raise exc
@@ -980,14 +989,13 @@ class NodeGrpcTunnelClient:
                 if self._services is not None and self._services.tty is not None
                 else 0
             )
-            resp = await stub.Heartbeat(
-                lifecycle_pb2.HeartbeatRequest(
-                    node_uuid=node_uuid,
-                    timestamp_ms=int(time.time() * 1000),
-                    sequence=seq,
-                    active_terminals=active_terminals,
-                )
+            request = lifecycle_pb2.HeartbeatRequest(
+                node_uuid=node_uuid,
+                timestamp_ms=int(time.time() * 1000),
+                sequence=seq,
+                active_terminals=active_terminals,
             )
+            resp = await asyncio.wait_for(stub.Heartbeat(request), timeout=30)
             if resp.config_stale:
                 self._last_inventory_hash = ""
             await asyncio.sleep(self._heartbeat_interval)

@@ -48,6 +48,9 @@ class _ServiceState:
     buffer: deque = field(default_factory=deque)
     task: asyncio.Task | None = None
     last_flush_at: float = 0.0
+    dropped_proc_visibility: int = 0
+    last_proc_visibility_warn_at: float = 0.0
+    last_sample_error: str = ""
 
 
 def _read_process_start_time_ns(pid: int) -> int:
@@ -191,6 +194,14 @@ class PerProcessGpuService:
     def is_enabled(self) -> bool:
         return self._state.enabled
 
+    def diagnostics(self) -> dict:
+        return {
+            "enabled": self._state.enabled,
+            "disabled_reason": self._state.disabled_reason,
+            "dropped_proc_visibility": self._state.dropped_proc_visibility,
+            "last_sample_error": self._state.last_sample_error,
+        }
+
     async def close(self) -> None:
         await self.disable()
         if self._nvml_initialized and self._nvml is not None:
@@ -262,15 +273,18 @@ class PerProcessGpuService:
         except Exception:
             return
         env_var = self._state.job_id_env_var
-        ts_ns = int(self._time() * 1_000_000_000)
+        now = self._time()
+        ts_ns = int(now * 1_000_000_000)
         new_samples: list[dict] = []
+        dropped_proc_count = 0
         for index in range(device_count):
             try:
                 handle = nvml.nvmlDeviceGetHandleByIndex(index)
                 accelerator_id = self._device_uuid(handle, index)
                 running = self._compute_running_processes(handle)
             except Exception as exc:
-                logger.debug(f"per_proc_gpu device {index} sample failed: {exc}")
+                self._state.last_sample_error = f"device {index}: {type(exc).__name__}"
+                logger.warning(f"per_proc_gpu device {index} sample failed: {exc}")
                 continue
             util_map = self._process_utilization(handle)
             for entry in running:
@@ -280,6 +294,7 @@ class PerProcessGpuService:
                 try:
                     start_ns = _read_process_start_time_ns(pid)
                 except (FileNotFoundError, ValueError, OSError, PermissionError):
+                    dropped_proc_count += 1
                     continue
                 util = util_map.get(pid) or {}
                 new_samples.append({
@@ -294,6 +309,19 @@ class PerProcessGpuService:
                     "dec_util_pct": float(util.get("dec", 0.0) or 0.0),
                     "job_id_hint": _read_job_id_hint(pid, env_var),
                 })
+
+        if dropped_proc_count > 0:
+            self._state.dropped_proc_visibility += dropped_proc_count
+            if (
+                self._state.last_proc_visibility_warn_at <= 0.0
+                or now - self._state.last_proc_visibility_warn_at >= 60.0
+            ):
+                self._state.last_proc_visibility_warn_at = now
+                logger.warning(
+                    f"per_proc_gpu dropped {dropped_proc_count} NVML PID(s) unreadable in /proc/<pid>/stat "
+                    f"(total_dropped={self._state.dropped_proc_visibility}); if node agent runs inside a "
+                    f"container, ensure --pid=host is configured for per-process GPU attribution"
+                )
 
         if not new_samples:
             return

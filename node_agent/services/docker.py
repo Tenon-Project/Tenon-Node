@@ -2147,6 +2147,10 @@ class DockerService:
     def _safe_enabled(self, key: str, default: bool = False) -> bool:
         return bool(self._safe_config().get(key, default))
 
+    @staticmethod
+    def _containerized_node() -> bool:
+        return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
     def _resolve_host_mount_path(self, path: Path) -> Path:
         """把节点进程视角的数据路径映射为 Docker daemon 可见的宿主路径。
 
@@ -2163,7 +2167,14 @@ class DockerService:
         """
         raw_host_root = str(self._safe_config().get("host_data_root") or "").strip()
         if not raw_host_root:
+            if self._containerized_node():
+                raise SecurityError(
+                    f"容器化节点无法映射托管挂载 {path}，请在 [safe] 设置 host_data_root "
+                    f"为节点数据目录 {data_root()} 对应的宿主机绝对路径"
+                )
             return path
+        if not Path(raw_host_root).is_absolute() or ".." in Path(raw_host_root).parts:
+            raise SecurityError("host_data_root 必须是无路径穿越的宿主机绝对路径")
         container_root = data_root()
         try:
             relative = path.resolve().relative_to(container_root)

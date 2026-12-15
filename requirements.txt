@@ -3,6 +3,7 @@ grpclib>=0.4.7
 h2>=4.1.0
 protobuf>=5.26.0
 psutil
+nvidia-ml-py>=12.570.172; platform_system=="Linux"
 APScheduler
 tomli
 peewee

@@ -236,7 +236,7 @@ def test_native_monitor_reports_real_pid_and_cleans_escaped_processes(tmp_path: 
     """启动器退出后仍按独占账户清理，并以真实 PID 回传与保存终态。"""
     port = _port(tmp_path)
     port._websocket = types.SimpleNamespace(websocket_send_json=AsyncMock())
-    process = types.SimpleNamespace(pid=4321, returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+    process = types.SimpleNamespace(pid=4321, returncode=0, stdout=None, stderr=None, wait=AsyncMock(return_value=0))
     terminate_account = Mock()
     monkeypatch.setattr(port._system_users, "terminate_job_processes", terminate_account)
 
@@ -263,10 +263,12 @@ def test_timeout_probe_retains_timeout_even_when_launcher_exits_zero(tmp_path, m
         pid = 987654321
         returncode = None
 
-        async def communicate(self):
+        stdout = stderr = None
+
+        async def wait(self):
             if self.returncode is None:
                 await asyncio.sleep(60)
-            return b"", b""
+            return self.returncode
 
     async def terminate(process):
         process.returncode = 0
