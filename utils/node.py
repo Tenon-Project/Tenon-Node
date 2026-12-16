@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 from datetime import datetime, timezone as datetime_timezone
-from threading import Thread
+from threading import Lock, Thread
 
 import aiohttp
 import psutil
@@ -31,6 +31,15 @@ _HYGON_STATIC_CACHE: (
     tuple[dict[int, dict[str, str]], dict[int, dict[str, str]]] | None
 ) = None
 _MIG_INVENTORY_UPLOADED: bool = False
+
+# NVIDIA 遥测优先走进程内 NVML，避免每 5 秒拉起一次 nvidia-smi 子进程。
+_NVML_TEMPERATURE_GPU = 0
+_NVML_INIT_RETRY_SECONDS = 60.0
+_NVML_LOCK = Lock()
+_NVML_MODULE = None
+_NVML_IMPORT_ATTEMPTED = False
+_NVML_INITIALIZED = False
+_NVML_INIT_RETRY_AFTER = 0.0
 
 
 @logger.catch
@@ -297,7 +306,108 @@ def _metric(flat_metrics: list[tuple[str, object]], candidates: list[tuple[str, 
     return None, None
 
 
+def _get_nvml_module():
+    """惰性加载 pynvml；导入失败后不再重复尝试。"""
+    global _NVML_MODULE, _NVML_IMPORT_ATTEMPTED
+    if _NVML_IMPORT_ATTEMPTED:
+        return _NVML_MODULE
+    _NVML_IMPORT_ATTEMPTED = True
+    try:
+        import pynvml
+    except ImportError:
+        _NVML_MODULE = None
+    else:
+        _NVML_MODULE = pynvml
+    return _NVML_MODULE
+
+
+def _ensure_nvml_initialized(nvml) -> bool:
+    """初始化 NVML 一次并保持到进程退出；失败后退避重试，避免每周期刷错。"""
+    global _NVML_INITIALIZED, _NVML_INIT_RETRY_AFTER
+    if _NVML_INITIALIZED:
+        return True
+    now = time.monotonic()
+    if now < _NVML_INIT_RETRY_AFTER:
+        return False
+    try:
+        nvml.nvmlInit()
+    except Exception:
+        _NVML_INIT_RETRY_AFTER = now + _NVML_INIT_RETRY_SECONDS
+        return False
+    _NVML_INITIALIZED = True
+    return True
+
+
+def _decode_nvml_text(value) -> str:
+    """pynvml 不同版本返回 str 或 bytes，统一成合法文本。"""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _nvml_call(callback, default=None):
+    """NVML 单字段读取失败（如不支持功耗读数）时降级为空值。"""
+    try:
+        return callback()
+    except Exception:
+        return default
+
+
+def _collect_nvidia_via_nvml(nvml) -> list[dict] | None:
+    """通过进程内 NVML 采样 NVIDIA GPU；不可用时返回 None 交给 nvidia-smi 回退。"""
+    try:
+        count = int(nvml.nvmlDeviceGetCount())
+    except Exception:
+        return None
+    if count < 0:
+        return None
+    if count == 0:
+        return []
+    accelerators: list[dict] = []
+    for index in range(count):
+        handle = _nvml_call(lambda: nvml.nvmlDeviceGetHandleByIndex(index))
+        if handle is None:
+            # 漏掉任意一张卡都容易误导排障，交回 nvidia-smi 回退取完整列表。
+            return None
+        uuid = _decode_nvml_text(_nvml_call(lambda: nvml.nvmlDeviceGetUUID(handle), ""))
+        name = _decode_nvml_text(_nvml_call(lambda: nvml.nvmlDeviceGetName(handle), ""))
+        utilization = _nvml_call(lambda: nvml.nvmlDeviceGetUtilizationRates(handle))
+        memory_info = _nvml_call(lambda: nvml.nvmlDeviceGetMemoryInfo(handle))
+        temperature = _nvml_call(
+            lambda: nvml.nvmlDeviceGetTemperature(handle, _NVML_TEMPERATURE_GPU),
+        )
+        power_mw = _nvml_call(lambda: nvml.nvmlDeviceGetPowerUsage(handle))
+        power = None
+        if isinstance(power_mw, (int, float)) and not isinstance(power_mw, bool):
+            power = float(power_mw) / 1000.0
+        accelerators.append(_accelerator_payload(
+            kind="GPU",
+            vendor="NVIDIA",
+            index=index,
+            uuid=uuid,
+            name=name,
+            usage=getattr(utilization, "gpu", None) if utilization is not None else None,
+            memory_usage=getattr(utilization, "memory", None) if utilization is not None else None,
+            memory_total=getattr(memory_info, "total", None) if memory_info is not None else None,
+            memory_used=getattr(memory_info, "used", None) if memory_info is not None else None,
+            temperature=temperature,
+            power=power,
+            source="nvml",
+        ))
+    return accelerators or None
+
+
 def _collect_nvidia_accelerators() -> list[dict]:
+    with _NVML_LOCK:
+        nvml = _get_nvml_module()
+        nvml_ready = nvml is not None and _ensure_nvml_initialized(nvml)
+    if nvml_ready:
+        accelerators = _collect_nvidia_via_nvml(nvml)
+        if accelerators is not None:
+            return accelerators
+
     output = _run_command([
         "nvidia-smi",
         "--query-gpu=index,uuid,name,utilization.gpu,utilization.memory,memory.total,memory.used,temperature.gpu,power.draw",
