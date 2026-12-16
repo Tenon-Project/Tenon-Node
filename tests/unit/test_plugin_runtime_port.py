@@ -1545,6 +1545,69 @@ def test_download_files_rejected_while_resource_is_being_reclaimed(runtime_port)
         marker.unlink(missing_ok=True)
 
 
+def test_download_default_limit_matches_panel_artifact_contract() -> None:
+    """默认下载上限必须与 Panel 制品契约对齐（4 GiB）。
+
+    E93 第三层根因：torch wheelhouse（2.7 GiB）是 Panel 授权签发的合法制品
+    （plugin_sdk PLUGIN_TEMP_DOWNLOAD_MAX_BYTES 与 training-core
+    storage.max_object_bytes 均为 4 GiB）；Node 侧默认上限旧值为 2 GiB，
+    导致 Panel 能签发但 Node 拒绝下载的制品区间（2–4 GiB）出现。此处钉住
+    常量，防止两侧契约再次漂移。
+    """
+    from node_agent.plugins.runtime_port import _DEFAULT_MAX_DOWNLOAD_BYTES
+
+    assert _DEFAULT_MAX_DOWNLOAD_BYTES == 4 * 1024 * 1024 * 1024
+
+
+def test_download_default_limit_path(tmp_path: Path) -> None:
+    """默认上限路径端到端：不传 max_bytes 时按 4 GiB 默认放行正常制品。
+
+    用 fake session + 真实流式计数覆盖 download 的默认参数路径（此前该路径
+    因 2 GiB 默认值在 2.7 GiB wheelhouse 上误拒）。显式超限分支由
+    max_bytes 小值模拟边界，验证 ``total > max_bytes`` 判定与报错。
+    """
+    import hashlib
+
+    artifact = b"wheelhouse" * (1024 * 1024)  # 8 MiB，远小于默认上限
+    sha = hashlib.sha256(artifact).hexdigest()
+    url = "http://127.0.0.1/wh.tar"
+    url_big = "http://127.0.0.1/big"
+    cfg = {
+        "safe": {
+            "trusted_download_hosts": "127.0.0.1",
+            "allow_insecure_trusted_download_http": True,
+        },
+    }
+
+    async def scenario() -> None:
+        port = NodePluginRuntimePort(
+            plugin_id="sample-runtime",
+            websocket=_Websocket(),
+            config_getter=lambda: cfg,
+            permissions=("runtime.workspace", "runtime.artifact.download"),
+            capabilities=("workspace", "artifact.download"),
+            root=tmp_path,
+            session=_FakeDownloadSession({url: artifact, url_big: artifact}),  # type: ignore[arg-type]
+            euid_getter=lambda: 1000,
+        )
+        try:
+            res = await port.download(
+                scope="workload", resource_id="job-dl-limit",
+                relative_path="wh.tar", url=url, sha256=sha,
+            )
+            assert res["size_bytes"] == len(artifact)
+            with pytest.raises(RuntimeError, match="制品超过大小限制"):
+                await port.download(
+                    scope="workload", resource_id="job-dl-limit",
+                    relative_path="big.bin",
+                    url=url_big, sha256=sha, max_bytes=16,
+                )
+        finally:
+            await port.close()
+
+    asyncio.run(scenario())
+
+
 def test_remote_runtime_port_rpc_roundtrip(tmp_path: Path) -> None:
     """_RemoteRuntimePort 与 PluginWorkerSupervisor._invoke_runtime 应对新能力完成 JSON-RPC 往返。"""
     import json

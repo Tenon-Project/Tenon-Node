@@ -96,7 +96,10 @@ def _resolve_data_root(config_getter: Callable[[], dict[str, object]] | None) ->
         return default
     return path
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
-_DEFAULT_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+# 默认下载上限与 Panel 侧制品契约对齐（plugin_sdk PLUGIN_TEMP_DOWNLOAD_MAX_BYTES
+# 与 training-core storage.max_object_bytes 均为 4 GiB）：低于制品上限会导致
+# Panel 合法签发的 2–4 GiB 制品（如 torch wheelhouse）在 Node 侧被拒绝下载。
+_DEFAULT_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_TEXT_BYTES = 1024 * 1024
 _ALLOWED_TEXT_MODES = frozenset({0o600, 0o640, 0o644})
 _OUTPUT_CHUNK_BYTES = 8 * 1024
