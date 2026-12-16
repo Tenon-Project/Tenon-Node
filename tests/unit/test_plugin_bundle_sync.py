@@ -479,3 +479,19 @@ def test_dispatcher_runs_sync_in_background_and_reports_result(monkeypatch) -> N
     assert resp.ok is True
     assert resp.changed is True
     assert resp.sync_request_id == "2ae19ef2-8df6-4a62-9ded-e6423cf7ed71"
+
+
+def test_plugin_invoke_method_deadline_covers_long_prepare() -> None:
+    """PluginService/Invoke 方法级 deadline 必须覆盖长耗时 prepare。
+
+    A12-E93 回归守护：旧值 60s 会在 Node 侧掐断单次同步 gRPC Invoke
+    （venv prepare 含 2.7GiB wheelhouse 下载 + 41 个 pip 安装，耗时数分钟），
+    以 DEADLINE_EXCEEDED 返回，Panel 补偿重试耗尽后任务 failed。注册 spec
+    必须保持 1 小时上限（与网关 PluginService/Invoke limit 对齐），不得
+    回退到短值。
+    """
+    from node_agent.rpc.handlers import plugins as plugins_handlers
+
+    spec = plugins_handlers.REGISTRY.export()["/tenon.node.v1.PluginService/Invoke"]
+    assert spec.timeout_seconds == 3600.0
+    assert spec.critical is True
