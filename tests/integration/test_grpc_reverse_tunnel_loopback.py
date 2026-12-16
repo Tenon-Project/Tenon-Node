@@ -151,9 +151,14 @@ async def test_reverse_h2_tunnel_unary_server_stream_and_bidi_stream(tmp_path) -
 
         # 3. ServerStream RPC: CommandExecutionService/ExecShellSingle
         cmd_stub = CommandExecutionServiceStub(channel)
+        echo_command = (
+            "cmd /c echo hello-grpc-stream"
+            if sys.platform == "win32"
+            else "echo hello-grpc-stream"
+        )
         exec_req = command_pb2.ExecShellSingleRequest(
             request_id="exec-loopback-1",
-            shell="echo hello-grpc-stream",
+            shell=echo_command,
             base_path=str(tmp_path),
             timeout_seconds=10,
             capture_stdout=True,

@@ -1,13 +1,17 @@
 """节点插件工作进程数据目录交接测试。"""
 from __future__ import annotations
 
-import grp
 import os
+
+import pytest
+
+if os.name != "posix":
+    pytest.skip("插件数据目录 chown 交接仅在 POSIX 生效", allow_module_level=True)
+
+import grp
 import pwd
 import types
 from pathlib import Path
-
-import pytest
 
 from node_agent.plugins.worker_process import _hand_over_plugin_data
 

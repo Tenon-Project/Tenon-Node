@@ -53,6 +53,7 @@ def test_client_certificate_and_key_must_be_configured_together(tmp_path: Path) 
             })
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 无 POSIX 权限位，产品按平台跳过 0600 校验")
 def test_private_key_permissions_must_not_expose_group_or_world(tmp_path: Path) -> None:
     """节点客户端私钥权限宽于 0600 时必须拒绝。"""
     certificate = tmp_path / "node.crt"
@@ -108,8 +109,12 @@ def test_artifact_context_does_not_load_node_client_identity(tmp_path: Path) -> 
     context.load_cert_chain.assert_not_called()
 
 
-def test_doctor_rejects_plugins_without_trusted_signing_key(tmp_path: Path) -> None:
+def test_doctor_rejects_plugins_without_trusted_signing_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """启用节点插件时自检必须要求至少一个 ML-DSA-87 信任锚。"""
+    monkeypatch.setattr("node_agent.cli.commands.doctor.sys.platform", "linux")
     config_path = tmp_path / "config.toml"
     _write_node_config(
         config_path,
@@ -120,8 +125,12 @@ def test_doctor_rejects_plugins_without_trusted_signing_key(tmp_path: Path) -> N
     assert "trusted_signing_keys" in detail
 
 
-def test_doctor_rejects_disabled_os_sandbox_for_plugins(tmp_path: Path) -> None:
+def test_doctor_rejects_disabled_os_sandbox_for_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """启用插件时不得通过配置静默降级为仅进程隔离。"""
+    monkeypatch.setattr("node_agent.cli.commands.doctor.sys.platform", "linux")
     config_path = tmp_path / "config.toml"
     _write_node_config(
         config_path,
@@ -131,6 +140,23 @@ def test_doctor_rejects_disabled_os_sandbox_for_plugins(tmp_path: Path) -> None:
     ok, detail = _check_config(str(config_path))
     assert ok is False
     assert "worker_require_os_sandbox" in detail
+
+
+def test_doctor_rejects_plugins_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 无 OS 沙箱实现，启用插件必须由自检明确拒绝。"""
+    monkeypatch.setattr("node_agent.cli.commands.doctor.sys.platform", "win32")
+    config_path = tmp_path / "config.toml"
+    _write_node_config(
+        config_path,
+        'trusted_signing_keys = ["publisher:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]\n'
+        "worker_require_os_sandbox = true",
+    )
+    ok, detail = _check_config(str(config_path))
+    assert ok is False
+    assert "Windows" in detail and "load_plugins=false" in detail
 
 
 def test_doctor_rejects_symlinked_config(tmp_path: Path) -> None:

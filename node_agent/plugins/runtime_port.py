@@ -6,6 +6,7 @@ import logging
 import asyncio
 import base64
 import contextlib
+import copy
 import errno
 import hashlib
 import json
@@ -22,7 +23,7 @@ import zipfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import aiohttp
 
@@ -1112,6 +1113,36 @@ class NodePluginRuntimePort:
             self._extract_tar_into(source, target, allow_links=allow_links)
             self._artifact_ledger.record_extracted_tree(source, target)
 
+    @staticmethod
+    def _sanitize_tar_members(members: list[tarfile.TarInfo]) -> list[tarfile.TarInfo]:
+        """复刻 tarfile.data_filter 的成员清洗：剥离高位权限、去写位、清空属主。"""
+        sanitized: list[tarfile.TarInfo] = []
+        for member in members:
+            if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                raise SecurityError(f"归档包含不支持的成员类型: {member.name}")
+            mode = member.mode
+            if mode is not None:
+                mode &= 0o755
+                if member.isfile() or member.islnk():
+                    if not mode & 0o100:
+                        mode &= ~0o111
+                    mode |= 0o600
+                elif member.isdir():
+                    # Python 3.10 的 extractall 会对目录执行 chmod(mode)，
+                    # mode=None 会抛 TypeError；用原权限（最少 0700、最多 0755）代替。
+                    mode = (mode & 0o755) | 0o700
+                else:
+                    mode = None
+            # Python 3.10 的 TarInfo 没有 replace()，复制后逐字段改写。
+            clone = copy.copy(member)
+            clone.mode = mode
+            clone.uid = None
+            clone.gid = None
+            clone.uname = None
+            clone.gname = None
+            sanitized.append(clone)
+        return sanitized
+
     def _extract_tar_into(self, source: Path, target: Path, *, allow_links: bool) -> None:
         """把 tar 解包进已受写标记保护的目录。"""
         with tarfile.open(source, "r:*") as archive:
@@ -1133,10 +1164,20 @@ class NodePluginRuntimePort:
                     resolved_link = link_base.joinpath(link_path).resolve()
                     if resolved_link != target and target not in resolved_link.parents:
                         raise SecurityError(f"归档链接目标越界: {member.linkname}")
+            extract_kwargs: dict[str, object] = {}
+            if hasattr(tarfile, "data_filter"):
+                extract_kwargs["filter"] = "data"
+            else:
+                # Python 3.10 等版本没有提取过滤器：用同语义的成员清洗替代，
+                # 避免把归档里的属主/高位权限原样落到宿主文件系统。
+                members = self._sanitize_tar_members(members)
             try:
-                archive.extractall(target, members=members, filter="data")
-            except tarfile.FilterError as exc:
-                raise SecurityError(f"归档安全过滤失败: {exc}") from exc
+                archive.extractall(target, members=members, **extract_kwargs)
+            except Exception as exc:
+                filter_error = getattr(tarfile, "FilterError", None)
+                if filter_error is not None and isinstance(exc, filter_error):
+                    raise SecurityError(f"归档安全过滤失败: {exc}") from exc
+                raise
 
     def extract_zip(
         self, *, source_scope: str, source_id: str, source_relative: str,
@@ -1198,7 +1239,7 @@ class NodePluginRuntimePort:
                     if mode not in {0, 0o100000, 0o040000} or relative in paths:
                         raise SecurityError("ZIP 归档包含链接、特殊文件或重复路径")
                     paths.add(relative)
-                    destination = staging / relative
+                    destination = staging.joinpath(*relative.split("/"))
                     if entry.is_dir():
                         destination.mkdir(parents=True, exist_ok=True)
                     else:
@@ -1225,7 +1266,7 @@ class NodePluginRuntimePort:
         matches: list[str] = []
         for directory in (root, *(path for path in root.iterdir() if path.is_dir())):
             if any(directory.joinpath(candidate).exists() for candidate in normalized):
-                matches.append("" if directory == root else str(directory.relative_to(root)))
+                matches.append("" if directory == root else directory.relative_to(root).as_posix())
         return tuple(matches)
 
     def find_file_parent_directories(
@@ -1985,7 +2026,13 @@ class NodePluginRuntimePort:
         path = Path(text)
         if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
             raise SecurityError(f"运行时相对路径非法: {value!r}")
-        return str(path)
+        # Windows 上 ``C:foo``（盘符相对）、``/foo``、``\\foo`` 都不是
+        # ``is_absolute()``，但拼接后可能落到磁盘工作目录或当前盘根；
+        # 这些语义在 POSIX 上也不应作为相对路径接受。
+        pure = PureWindowsPath(text)
+        if pure.drive or pure.root or ":" in text:
+            raise SecurityError(f"运行时相对路径非法: {value!r}")
+        return path.as_posix()
 
     def _require(self, permission: str) -> None:
         """校验插件运行时权限。"""

@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from node_agent.services import workload_files
 from node_agent.services.workload_files import _open_regular_file, _path
 from utils.security import SecurityError
 
@@ -10,6 +11,15 @@ from utils.security import SecurityError
 def test_workload_files_reject_ambiguous_paths(path):
     with pytest.raises(SecurityError):
         _path(path)
+
+
+def test_workload_files_reject_windows_reserved_names(monkeypatch):
+    """Windows 保留设备名与尾随点/空格会被系统解析成别的对象，必须拒绝。"""
+    monkeypatch.setattr(workload_files.os, "name", "nt")
+    for path in ("CON", "sub/nul.txt", "com1", "LPT9.log", "trailing.", "trailing "):
+        with pytest.raises(SecurityError):
+            _path(path)
+    assert _path("normal/file.txt") == ("normal", "file.txt")
 
 
 def test_output_listing_is_scoped_and_does_not_follow_links(tmp_path):

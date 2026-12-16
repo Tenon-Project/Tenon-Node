@@ -39,3 +39,16 @@ async def test_sc_backend_does_not_use_partial_powershell_environment(monkeypatc
     await ServiceManager("windows_sc", runner=runner).operate("Spooler", "start")
 
     assert runner.argv[0] == ("sc.exe", "start", "Spooler")
+
+
+@pytest.mark.asyncio
+async def test_windows_service_list_switches_stdout_to_utf8(monkeypatch) -> None:
+    """PS 5.1 的默认 GBK stdout 会让中文服务名/描述乱码，必须显式切 UTF-8。"""
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
+    runner = FakeRunner()
+
+    await ServiceManager("windows_scm", runner=runner).list()
+
+    script = runner.argv[0][-1]
+    assert script.startswith("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);")
+    assert "Get-CimInstance Win32_Service" in script

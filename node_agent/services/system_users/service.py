@@ -1535,7 +1535,9 @@ def _group_exists(name: str) -> bool:
 
 
 def _chown(path: Path, uid: int, gid: int) -> None:
-    """改变路径属主；非 root 下会失败，由调用方容忍。"""
+    """改变路径属主；非 root 下会失败，由调用方容忍，Windows 无 POSIX 属主概念。"""
+    if os.name == "nt":
+        return
     try:
         os.chown(path, uid, gid)
     except OSError:

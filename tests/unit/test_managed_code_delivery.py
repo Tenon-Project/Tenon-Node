@@ -116,6 +116,7 @@ def test_download_sources_use_one_neutral_host_policy() -> None:
         assert obsolete_key not in _DEFAULT_SAFE_CONFIG
 
 
+@pytest.mark.skipif(os.name == "nt", reason="场景模拟 POSIX chown 降级；Windows 无 os.chown")
 def test_managed_runtime_uses_node_uid_when_named_user_cannot_be_chowned(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

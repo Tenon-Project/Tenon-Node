@@ -156,6 +156,7 @@ def test_runtime_user_service_uses_actual_root_after_reload(tmp_path: Path) -> N
     asyncio.run(port.close())
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 账户级资源限制实现")
 def test_macos_memory_limit_kills_whole_task_account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """内存超限终止独占 UID 的全部成员，包含脱离原进程树的成员。"""
     import pwd
@@ -206,6 +207,7 @@ def test_macos_memory_limit_kills_whole_task_account(tmp_path: Path, monkeypatch
     assert masks == [0o007]
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 账户级资源限制实现")
 def test_macos_rejects_privileged_identity_before_spawning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """账户查询异常指向 root 时不得执行用户命令。"""
     import pwd
@@ -229,7 +231,7 @@ def test_internal_launcher_entry_does_not_start_node_or_initialize_storage(entry
     )
     assert result.returncode == 126
     assert result.stdout == b""
-    assert result.stderr == b"SM_PROCESS_FAILED:invalid_parameter:0\n"
+    assert result.stderr.rstrip(b"\r\n") == b"SM_PROCESS_FAILED:invalid_parameter:0"
 
 
 def test_native_monitor_reports_real_pid_and_cleans_escaped_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -319,8 +321,9 @@ def test_cleanup_retains_artifacts_before_releasing_bounded_volume(tmp_path: Pat
         """模拟卸载后清空镜像数据，验证保留文件已移出卷。"""
         assert retained.read_bytes() == b"trained-model"
         retained_root = port.owner_root() / "retained/job-1"
-        assert retained_root.stat().st_mode & 0o777 == 0o700
-        assert retained_root.stat().st_uid == os.geteuid()
+        if os.name == "posix":
+            assert retained_root.stat().st_mode & 0o777 == 0o700
+            assert retained_root.stat().st_uid == os.geteuid()
         released.append(root)
         shutil.rmtree(root / "workspace")
 
@@ -338,6 +341,7 @@ def test_cleanup_retains_artifacts_before_releasing_bounded_volume(tmp_path: Pat
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 目录句柄保护实现")
 def test_workload_directory_protection_refuses_linked_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     port = _port(tmp_path)
     root = Path(port.ensure_directory("workload", "job-1", ""))
@@ -351,6 +355,7 @@ def test_workload_directory_protection_refuses_linked_workdir(tmp_path: Path, mo
     asyncio.run(port.close())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="systemd 仅在 Linux/POSIX 运行")
 def test_systemd_argv_uses_service_execution_properties(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """执行沙箱属性只能用于 service，不能放在外部进程 scope 上。"""
     port = _port(tmp_path)
@@ -372,6 +377,7 @@ def test_systemd_argv_uses_service_execution_properties(tmp_path: Path, monkeypa
     asyncio.run(port.close())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="systemd 仅在 Linux/POSIX 运行")
 def test_systemd_start_uses_pid_handshake_and_private_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """环境值通过私有请求传递，service 的终止目标与真实训练 PID 一同登记。"""
     port = _port(tmp_path)

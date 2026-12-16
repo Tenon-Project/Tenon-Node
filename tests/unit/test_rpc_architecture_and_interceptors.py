@@ -390,7 +390,8 @@ async def test_pki_enrollment_uses_exact_paths_and_0600_key_and_renews_under_one
         ("POST", "https://panel.example.test/api/auth/node/enroll"),
     ]
     assert res.gateway_grpc_endpoint == "127.0.0.1:9443"
-    assert (os.stat(paths.key_file).st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (os.stat(paths.key_file).st_mode & 0o777) == 0o600
     assert cert_needs_renewal(paths.cert_file.read_bytes(), now=now)
 
     # Renew via gRPC stub when < 1/3 lifetime remaining
@@ -413,4 +414,5 @@ async def test_pki_enrollment_uses_exact_paths_and_0600_key_and_renews_under_one
     )
     assert renewed is True
     assert not cert_needs_renewal(paths.cert_file.read_bytes(), now=now)
-    assert (os.stat(paths.key_file).st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (os.stat(paths.key_file).st_mode & 0o777) == 0o600

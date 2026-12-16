@@ -30,6 +30,9 @@ except ImportError:  # pragma: no cover - 仅 Windows
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Win32 ``ERROR_LOCK_VIOLATION``：``LockFileEx`` 目标区间已被他人占用。
+WINDOWS_LOCK_VIOLATION_ERRNO = 33
+
 
 #: 固定锁文件名。放在安装目录的 ``data/`` 下，与数据根解耦。
 _SWITCH_LOCK_FILENAME = ".storage_switch.lock"
@@ -173,7 +176,6 @@ def _win32_lock(descriptor: int, *, exclusive: bool) -> None:
 
     lockfile_exclusive_lock = 0x00000002
     lockfile_fail_immediately = 0x00000001
-    error_lock_violation = 33
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = wintypes.HANDLE(msvcrt.get_osfhandle(descriptor))
@@ -182,7 +184,7 @@ def _win32_lock(descriptor: int, *, exclusive: bool) -> None:
     # 锁整个文件（0 字节区间表示直到文件末尾）。
     if not kernel32.LockFileEx(handle, flags, 0, _WIN32_LOCK_BYTES, _WIN32_LOCK_BYTES, ctypes.byref(overlapped)):
         error = ctypes.get_last_error()
-        if error == error_lock_violation:
+        if error == WINDOWS_LOCK_VIOLATION_ERRNO:
             raise OSError(error, "锁被占用")
         raise OSError(error, f"LockFileEx 失败（{error}）")
 

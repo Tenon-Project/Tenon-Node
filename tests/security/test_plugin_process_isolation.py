@@ -28,6 +28,11 @@ from utils.plugin_manager import NodePluginManager
 _PRIVATE_KEY = MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
 _PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes_raw()).decode("ascii")
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows 无节点插件 OS 沙箱，插件运行时按设计不可用",
+)
+
 
 class _Websocket:
     """记录节点插件运行日志和出站动作。"""
@@ -118,6 +123,7 @@ async def _install(
             "worker_restart_window_seconds": 300,
             "worker_log_lines_per_minute": log_limit,
             "worker_log_line_bytes": 1024,
+            "worker_require_os_sandbox": os.name != "nt",
         },
     }
     websocket = _Websocket(fail_count=websocket_fail_count)
@@ -294,6 +300,7 @@ def test_runtime_logs_retry_after_temporary_websocket_failure(tmp_path: Path) ->
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 无 seccomp/sandbox 实现，按策略拒绝 OS 沙箱")
 def test_os_sandbox_blocks_network_and_process_creation() -> None:
     """平台 OS 沙箱必须在语言守卫之外拒绝 socket 和派生进程。"""
     repository_root = Path(__file__).resolve().parents[2]
@@ -352,7 +359,7 @@ def test_killed_plugin_worker_restarts_without_host_restart(tmp_path: Path) -> N
             plugin = manager.get_plugin("isolation-sample")
             assert plugin is not None and plugin.worker_pid is not None
             old_worker_pid = plugin.worker_pid
-            os.kill(old_worker_pid, signal.SIGKILL)
+            os.kill(old_worker_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             await asyncio.sleep(0.05)
             assert await manager.handle_action("plugin:isolation-sample:run", {"retry": True}) is True
             assert os.getpid() == host_pid
@@ -376,11 +383,11 @@ def test_repeated_worker_crashes_trigger_quarantine(tmp_path: Path) -> None:
         try:
             plugin = manager.get_plugin("isolation-sample")
             assert plugin is not None and plugin.worker_pid is not None
-            os.kill(plugin.worker_pid, signal.SIGKILL)
+            os.kill(plugin.worker_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             await asyncio.sleep(0.05)
             assert await manager.handle_action("plugin:isolation-sample:run", {"attempt": 1}) is True
             assert plugin.worker_pid is not None
-            os.kill(plugin.worker_pid, signal.SIGKILL)
+            os.kill(plugin.worker_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             await asyncio.sleep(0.05)
             assert await manager.handle_action("plugin:isolation-sample:run", {"attempt": 2}) is False
             assert plugin.quarantined is True

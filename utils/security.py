@@ -118,12 +118,14 @@ def build_command_argv(command: str) -> list[str]:
         raise SecurityError("NUL byte")
 
     try:
-        if os.name == "nt":
-            tokens = shlex.split(command, posix=False)
-        else:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION_CHARS)
-            lexer.whitespace_split = True
-            tokens = list(lexer)
+        lexer = shlex.shlex(
+            command,
+            posix=os.name != "nt",
+            punctuation_chars=SHELL_PUNCTUATION_CHARS,
+        )
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError as e:
         raise SecurityError(f"invalid command syntax: {e}") from e
 

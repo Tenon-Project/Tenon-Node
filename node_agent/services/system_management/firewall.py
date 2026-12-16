@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .contracts import FirewallRule, FirewallRuleDraft, ManagementError
-from .runner import CommandRunner
+from .runner import POWERSHELL_UTF8_PREFIX, CommandRunner
 
 
 @dataclass(frozen=True)
@@ -157,7 +157,17 @@ class FirewallManager:
         executable = shutil.which("powershell") or shutil.which("pwsh")
         if not executable:
             raise ManagementError("unsupported_backend", "PowerShell NetSecurity 模块不可用")
-        return (executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(script.encode("utf-16le")).decode("ascii"))
+        prefixed = POWERSHELL_UTF8_PREFIX + script
+        return (executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(prefixed.encode("utf-16le")).decode("ascii"))
+
+    @staticmethod
+    def _windows_rule_enabled(value: object) -> bool:
+        """解析 PowerShell 5.1 的 Enabled 枚举（True=1、False=2，部分对象为 1/0）。"""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value == 1
+        return str(value).strip().lower() in {"true", "1"}
 
     @staticmethod
     def _powershell_json_script(payload: dict[str, object], body: str) -> str:
@@ -165,13 +175,18 @@ class FirewallManager:
         return "$ErrorActionPreference='Stop';$request=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'))|ConvertFrom-Json;" + body
 
     async def _windows_rules(self) -> list[FirewallRule]:
+        # 逐条 `Get-NetFirewallPortFilter -AssociatedNetFirewallRule` 在整机
+        # 规模下需 30s+；改为一次性取全部 port filter 并按 InstanceID 关联。
         script = (
-            "$rows=Get-NetFirewallRule -PolicyStore ActiveStore|ForEach-Object {"
-            "$port=Get-NetFirewallPortFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue|Select-Object -First 1;"
+            "$filters=@{};"
+            "Get-NetFirewallPortFilter -PolicyStore ActiveStore -ErrorAction Stop|ForEach-Object {"
+            "if($_.InstanceID){$filters[[string]$_.InstanceID]=$_}};"
+            "$rows=Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop|ForEach-Object {"
+            "$port=$filters[[string]$_.InstanceID];"
             "[PSCustomObject]@{Name=$_.Name;DisplayName=$_.DisplayName;Enabled=$_.Enabled;Direction=$_.Direction;Action=$_.Action;Protocol=$port.Protocol;LocalPort=$port.LocalPort;Profile=$_.Profile}};"
             "$rows|ConvertTo-Json -Compress"
         )
-        result = await self.runner.checked(self._powershell_command(script), timeout=30)
+        result = await self.runner.checked(self._powershell_command(script), timeout=90)
         try:
             rows = json.loads(result.stdout or "[]")
         except json.JSONDecodeError as exc:
@@ -185,13 +200,27 @@ class FirewallManager:
             if not isinstance(row, dict) or not row.get("Name"):
                 continue
             protocol = self._windows_protocol(row.get("Protocol"))
-            direction = "in" if str(row.get("Direction") or "").lower() == "inbound" else "out"
-            action = "allow" if str(row.get("Action") or "").lower() == "allow" else "deny"
+            direction = self._windows_direction(row.get("Direction"))
+            action = self._windows_action(row.get("Action"))
             local_port = str(row.get("LocalPort") or "")
             ports = () if local_port in {"", "Any"} else (local_port,)
             rule_id = str(row["Name"])
-            mapped.append(FirewallRule(rule_id, str(row.get("DisplayName") or rule_id), "windows_defender", str(row.get("Enabled") or "").lower() == "true", direction, action, protocol, destination_ports=ports, scope="managed" if rule_id.startswith(self.WINDOWS_RULE_PREFIX) else "system", persistent=True, raw_rule=json.dumps(row, ensure_ascii=True)))
+            mapped.append(FirewallRule(rule_id, str(row.get("DisplayName") or rule_id), "windows_defender", self._windows_rule_enabled(row.get("Enabled")), direction, action, protocol, destination_ports=ports, scope="managed" if rule_id.startswith(self.WINDOWS_RULE_PREFIX) else "system", persistent=True, raw_rule=json.dumps(row, ensure_ascii=True)))
         return mapped
+
+    @staticmethod
+    def _windows_direction(value: object) -> str:
+        """解析 Direction 枚举（PS 5.1：Inbound=1/Outbound=2）。"""
+        if isinstance(value, int):
+            return "in" if value == 1 else "out"
+        return "in" if str(value or "").strip().lower() in {"inbound", "1"} else "out"
+
+    @staticmethod
+    def _windows_action(value: object) -> str:
+        """解析 Action 枚举（PS 5.1：Allow=2/Block=4）。"""
+        if isinstance(value, int):
+            return "allow" if value == 2 else "deny"
+        return "allow" if str(value or "").strip().lower() in {"allow", "2"} else "deny"
 
     @staticmethod
     def _windows_protocol(value: object) -> str:
@@ -574,7 +603,7 @@ class FirewallManager:
             body = (
                 "$desired=@($request.rules|ForEach-Object {[string]$_.Name});"
                 "foreach($row in @($request.rules)){"
-                "$params=@{Name=[string]$row.Name;DisplayName=[string]$row.DisplayName;Direction=[string]$row.Direction;Action=[string]$row.Action;Enabled=([bool]$row.Enabled);Profile='Any'};"
+                "$params=@{Name=[string]$row.Name;DisplayName=[string]$row.DisplayName;Direction=[string]$row.Direction;Action=[string]$row.Action;Enabled=(([string]$row.Enabled).ToLower() -eq 'true' -or [string]$row.Enabled -eq '1');Profile='Any'};"
                 "$protocol=([string]$row.Protocol).ToLower();if($protocol -eq '6'){$protocol='tcp'}elseif($protocol -eq '17'){$protocol='udp'}elseif($protocol -eq '1'){$protocol='icmp'}elseif($protocol -eq '256'){$protocol='any'};"
                 "if($protocol -ne 'any' -and $protocol){$params.Protocol=$protocol};"
                 "if($null -ne $row.LocalPort -and [string]$row.LocalPort -ne '' -and [string]$row.LocalPort -ne 'Any'){$params.LocalPort=[string]$row.LocalPort};"

@@ -113,11 +113,21 @@ class TestExecuteUtilsProcessGroup(unittest.TestCase):
         utils._executeUtils__send_websocket_action = lambda *a, **k: None  # noqa: SLF001
 
         fake_proc = mock.Mock()
-        fake_proc.pid = os.getpid()
+        # 用不存在的 PID：Windows 分支会按 pid 解析真实进程树，不能用测试进程自身。
+        fake_proc.pid = 999_999
         fake_proc.poll.return_value = None
         fake_proc.wait = mock.Mock()  # 立即返回，不触发 SIGKILL
         utils._executeUtils__process_list["abort-uuid"] = fake_proc  # noqa: SLF001
         utils._executeUtils__request_id["abort-uuid"] = "r"  # noqa: SLF001
+
+        if os.name == "nt":
+            utils.abort_command("abort-uuid")
+            self.assertTrue(
+                fake_proc.terminate.called or fake_proc.kill.called,
+                "Windows 下 abort 应终止子进程",
+            )
+            loop.close()
+            return
 
         killed_signals = []
         with mock.patch("utils.executeUtils.os.getpgid", return_value=999), \
@@ -129,6 +139,33 @@ class TestExecuteUtilsProcessGroup(unittest.TestCase):
         self.assertTrue(mock_killpg.called, "abort 应通过 killpg 杀进程组")
         self.assertTrue(any(args[1] == -15 for args in killed_signals),
                         f"应先发 SIGTERM 给进程组，实际: {killed_signals}")
+        loop.close()
+
+    def test_abort_timeout_force_kills_on_windows(self):
+        """Windows 无 SIGKILL：超时强制结束必须走 kill()，不能因取常量抛 AttributeError。"""
+        utils, loop = _build_utils()
+        sent_actions = []
+        utils._executeUtils__send_websocket_action = (  # noqa: SLF001
+            lambda action, payload=None, force=False: sent_actions.append((action, payload))
+        )
+
+        fake_proc = mock.Mock()
+        # 不存在的 PID：psutil 查不到进程，走 terminate/kill 回退，不会波及测试进程。
+        fake_proc.pid = 999_999
+        fake_proc.poll.return_value = None
+        fake_proc.wait = mock.Mock(side_effect=subprocess.TimeoutExpired("cmd", 2))
+        utils._executeUtils__process_list["win-abort-uuid"] = fake_proc  # noqa: SLF001
+        utils._executeUtils__request_id["win-abort-uuid"] = "r"  # noqa: SLF001
+
+        with mock.patch("utils.executeUtils.sys.platform", "win32"):
+            utils.abort_command("win-abort-uuid")
+
+        self.assertTrue(fake_proc.terminate.called, "Windows 中止应先 terminate")
+        self.assertTrue(fake_proc.kill.called, "超时后必须强制 kill")
+        self.assertTrue(
+            any(action == "execute:stop" for action, _payload in sent_actions),
+            "强制结束后仍必须回传 execute:stop",
+        )
         loop.close()
 
 

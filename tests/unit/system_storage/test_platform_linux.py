@@ -105,7 +105,7 @@ class CapabilityTests(unittest.TestCase):
             run=_Runner({}),
             which=_which_available("lsblk", "smartctl", "mdadm", "mount"),
         )
-        with patch("os.geteuid", return_value=1000):
+        with patch("os.geteuid", return_value=1000, create=True):
             capability = backend.capabilities()
         self.assertFalse(capability.elevated)
         self.assertIn("permission_denied", capability.reasons)
@@ -118,7 +118,7 @@ class CapabilityTests(unittest.TestCase):
             run=_Runner({}),
             which=_which_available("lsblk", "smartctl", "mdadm", "zpool", "mount"),
         )
-        with patch("os.geteuid", return_value=0):
+        with patch("os.geteuid", return_value=0, create=True):
             capability = backend.capabilities()
         self.assertTrue(capability.elevated)
         self.assertIn("create_partition", capability.device_operations)

@@ -65,6 +65,7 @@
 
 
 import os
+import tempfile
 import time
 
 from loguru import logger
@@ -73,6 +74,16 @@ from loguru import logger
 MAX_LOG_FILE_BYTES = int(os.getenv("TENON_NODE_LOG_MAX_BYTES", str(20 * 1024 * 1024)))
 MAX_LOG_TOTAL_BYTES = int(os.getenv("TENON_NODE_LOG_MAX_TOTAL_BYTES", str(200 * 1024 * 1024)))
 LOG_RETENTION_DAYS = 30
+
+
+def _fallback_log_dir() -> str:
+    """返回按用户隔离的临时日志目录（Windows 无 ``os.getuid``）。"""
+    if os.name == "nt":
+        raw_user = os.getenv("USERNAME") or str(os.getpid())
+        user_tag = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in raw_user) or str(os.getpid())
+    else:
+        user_tag = str(os.getuid())
+    return os.path.join(tempfile.gettempdir(), f"tenon-node-logs-{user_tag}")
 
 
 def _log_rotation(message, file) -> bool:
@@ -107,7 +118,8 @@ def _log_retention(logs: list[str]) -> None:
             used_bytes += size
 
 
-if os.getenv("TENON_NODE_DISABLE_FILE_LOG") != "1":
+def _configure_file_logger() -> None:
+    """配置按日滚动日志；主目录不可写时回退到用户临时目录。"""
     log_dir = os.getenv("TENON_NODE_LOG_DIR", "logs")
     try:
         os.makedirs(log_dir, exist_ok=True)
@@ -123,10 +135,7 @@ if os.getenv("TENON_NODE_DISABLE_FILE_LOG") != "1":
         # 若直接放弃文件日志，容器 stdout 又被宿主吞掉，故障现场会彻底
         # 丢失（实测 GPU 派发失败时拿不到任何节点侧线索）。这里退到该
         # 进程自己的临时目录，至少把日志留在可访问的位置。
-        fallback_dir = os.path.join(
-            os.getenv("TMPDIR") or "/tmp",
-            f"tenon-node-logs-{os.getuid()}",
-        )
+        fallback_dir = _fallback_log_dir()
         try:
             os.makedirs(fallback_dir, exist_ok=True)
             logger.add(
@@ -142,3 +151,7 @@ if os.getenv("TENON_NODE_DISABLE_FILE_LOG") != "1":
                 f"节点文件日志不可用，已回退到控制台日志: {exc}; "
                 f"临时目录同样不可用: {fallback_exc}"
             )
+
+
+if os.getenv("TENON_NODE_DISABLE_FILE_LOG") != "1":
+    _configure_file_logger()

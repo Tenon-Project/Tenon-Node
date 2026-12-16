@@ -27,9 +27,17 @@ from utils.plugin_manager import NodePluginManager
 
 _PRIVATE_KEY = MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
 _PUBLIC_KEY = base64.b64encode(_PRIVATE_KEY.public_key().public_bytes_raw()).decode("ascii")
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows 无节点插件 OS 沙箱，插件运行时按设计不可用",
+)
 _CONFIG = {
     "safe": {"load_plugins": True},
-    "plugin_runtime": {"trusted_signing_keys": [f"test-publisher:{_PUBLIC_KEY}"]},
+    "plugin_runtime": {
+        "trusted_signing_keys": [f"test-publisher:{_PUBLIC_KEY}"],
+        "worker_require_os_sandbox": os.name != "nt",
+    },
 }
 
 

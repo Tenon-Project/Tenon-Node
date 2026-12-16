@@ -34,7 +34,7 @@ def status(
     typer.echo(f"配置文件: {config_path}")
 
     if not os.path.exists(config_path):
-        typer.secho("  ⚠ config.toml 不存在，节点未初始化", fg=typer.colors.YELLOW)
+        typer.secho("  [!] config.toml 不存在，节点未初始化", fg=typer.colors.YELLOW)
         typer.echo("提示：运行 `python -m node_agent cli config init` 生成默认配置。")
         raise typer.Exit(code=1)
 
@@ -79,7 +79,7 @@ def status(
     typer.secho("== 安全开关 ==", bold=True)
     for key, value in build_safe_flags_snapshot(safe).items():
         color = typer.colors.GREEN if value else typer.colors.RED
-        mark = typer.style("●", fg=color)
+        mark = typer.style("*", fg=color)
         typer.echo(f"  {mark} {key}: {value}")
 
     typer.echo("")

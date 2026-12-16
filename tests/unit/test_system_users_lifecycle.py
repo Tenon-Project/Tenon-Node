@@ -1,6 +1,7 @@
 """账户回收互斥、创建补偿与任务磁盘边界回归。"""
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -20,6 +21,7 @@ def _idle(service, *, age: int = 1000) -> object:
     return R.create_record(username="smu-abc", kind="platform", tags="temp:platform", owner_plugin_id="owner-a", external_key="user-a", home_path=str(home), uid=1500, gid=1500, status="idle", last_active_at=time.time() - age * 3600)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="依赖 POSIX pwd/grp 与 LinuxBackend 语义")
 def test_restore_missing_platform_account(service, isolated_db, monkeypatch):
     import grp
     import pwd
@@ -146,6 +148,7 @@ def test_failed_compensation_remains_registered(service, isolated_db, monkeypatc
     assert service.cleanup_temporary_user(owner_plugin_id="owner-a", external_key="user-a")["status"] == "cleaned"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="依赖 /proc/self/status CapEff 探测 Linux 挂载能力")
 def test_missing_mount_capability_only_blocks_volume_fallback(service, isolated_db, monkeypatch):
     workspace = service._data_root / "owner-a" / "workload" / "job-b" / "workspace"
     workspace.mkdir(parents=True)

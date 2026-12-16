@@ -6,6 +6,7 @@ Records terminal output to local files under data/terminal_record/.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import socket
 import sys
@@ -13,13 +14,13 @@ import uuid
 from threading import Thread
 from time import sleep
 
-import paramiko
+if sys.platform == "win32":
+    from winpty import PTY as WinPty
+else:
+    import paramiko
 
 from utils.logger import logger
 from utils.security import DISABLED_SSH_ALGORITHMS, coerce_int, safe_data_dir, safe_join
-
-if sys.platform == "win32":
-    from winpty import PTY as WinPty
 
 
 MAX_TERMINAL_SESSIONS = 8
@@ -40,6 +41,29 @@ def _is_loopback_host(host: str) -> bool:
         return False
     addresses = {item[4][0] for item in infos if item and item[4]}
     return bool(addresses) and all(ipaddress.ip_address(address).is_loopback for address in addresses)
+
+
+def _close_terminal_handle(session: object) -> None:
+    """关闭终端会话；Windows WinPTY 无 close()，需终止子进程并解阻读取。"""
+    if sys.platform != "win32":
+        session.close()
+        return
+    with contextlib.suppress(Exception):
+        session.cancel_io()
+    try:
+        pid = int(session.pid)
+    except Exception:
+        return
+    if pid <= 0:
+        return
+    import psutil
+
+    with contextlib.suppress(Exception):
+        parent = psutil.Process(pid)
+        for child in parent.children(recursive=True):
+            with contextlib.suppress(Exception):
+                child.kill()
+        parent.kill()
 
 
 class TerminalService:
@@ -68,7 +92,7 @@ class TerminalService:
                 login_status = True
         else:
             win32_terminal = WinPty(cols=80, rows=25)
-            win32_terminal.spawn(b"C:\\windows\\system32\\WindowsPowerShell\\v1.0\\powershell.exe")
+            win32_terminal.spawn("C:\\windows\\system32\\WindowsPowerShell\\v1.0\\powershell.exe")
             child = win32_terminal
             login_status = True
 
@@ -123,7 +147,7 @@ class TerminalService:
         if session_id in self._sessions:
             session = self._sessions.pop(session_id)
             try:
-                session.close()
+                _close_terminal_handle(session)
             except Exception as e:
                 logger.warning(f"[{session_id}]关闭终端会话异常: {e}")
         else:
@@ -166,16 +190,31 @@ class TerminalService:
             base_path = safe_data_dir("terminal_record", create=True)
             fd = open(safe_join(base_path, session_id + ".txt"), "w+", encoding="utf-8")
             try:
-                while self._sessions.get(session_id) is not None:
+                while True:
+                    session = self._sessions.get(session_id)
+                    if session is None:
+                        break
                     output = ""
                     if sys.platform != "win32":
-                        if self._sessions[session_id].recv_ready():
+                        if session.recv_ready():
                             try:
-                                output = self._sessions[session_id].recv(1024).decode("utf-8", errors="replace")
+                                output = session.recv(1024).decode("utf-8", errors="replace")
                             except Exception as e:
                                 logger.error(f"[Session: {session_id}] Get terminal output error! {e}")
                     else:
-                        output = self._sessions[session_id].read()
+                        try:
+                            output = session.read()
+                        except (EOFError, OSError):
+                            break
+                        # pywinpty 在子进程退出后 read() 返回空串而不抛异常；
+                        # 若不显式判定 EOF，线程会永久空转并占用会话名额。
+                        if (
+                            not output
+                            and hasattr(session, "iseof")
+                            and hasattr(session, "isalive")
+                            and (session.iseof() or not session.isalive())
+                        ):
+                            break
                     if output:
                         if fd.tell() < MAX_TERMINAL_RECORD_BYTES:
                             fd.write(output)
@@ -184,6 +223,12 @@ class TerminalService:
                         sleep(0.02)
             finally:
                 fd.close()
+                if sys.platform == "win32":
+                    # 子进程自然退出后读取线程自行收尾，释放会话名额。
+                    dead = self._sessions.pop(session_id, None)
+                    if dead is not None:
+                        with contextlib.suppress(Exception):
+                            _close_terminal_handle(dead)
             logger.debug(f"session {session_id} get output stop")
 
         thread = Thread(target=_read_loop, daemon=True)

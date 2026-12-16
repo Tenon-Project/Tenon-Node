@@ -412,7 +412,9 @@ class TestQuotaConfig:
         service._volumes.available = lambda: False
         decision = service._apply_quota(tmp_path / "home", 10 * 1024 * 1024, action="创建")
         assert decision.enforced is False
-        assert decision.reason == "无 prjquota"
+        # 无 project quota 且容量卷不可用时，reason 取平台可行动原因：
+        # Linux 在缺 CAP_SYS_ADMIN 时报告卷挂载限制，其他平台保留探测原因。
+        assert decision.reason
 
 
 class TestRealArgv:

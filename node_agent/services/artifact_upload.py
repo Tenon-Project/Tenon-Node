@@ -209,21 +209,24 @@ class ArtifactUploadService:
         where the artifact directory was supposed to contain only managed workload
         outputs.
         """
-        if not local_path.startswith("/"):
+        if not os.path.isabs(local_path):
             raise ValueError("local_path must be absolute")
         if "\x00" in local_path:
             raise ValueError("local_path contains NUL byte")
-        declared_parent = os.path.realpath(os.path.dirname(local_path) or "/")
+        declared_parent = os.path.realpath(os.path.dirname(local_path) or os.path.sep)
         target_real = os.path.realpath(local_path)
         try:
             common = os.path.commonpath([declared_parent, target_real])
         except ValueError:
             raise ValueError(f"symlink target escapes declared parent: {local_path}")
-        if common != declared_parent:
+        if os.path.normcase(common) != os.path.normcase(declared_parent):
             raise ValueError(f"symlink target escapes declared parent: {local_path}")
         runtime_root = data_root()
-        target_path = Path(target_real)
-        if target_path != runtime_root and runtime_root not in target_path.parents:
+        try:
+            common_root = os.path.commonpath([str(runtime_root), target_real])
+        except ValueError:
+            raise ValueError(f"local_path must stay under node data root: {local_path}")
+        if os.path.normcase(common_root) != os.path.normcase(str(runtime_root)):
             raise ValueError(f"local_path must stay under node data root: {local_path}")
         return target_real
 

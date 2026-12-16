@@ -1093,9 +1093,18 @@ def resource_lock(directory: Path, *, create: bool = True) -> Iterator[bool]:
             if fcntl is not None:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
             else:  # pragma: no cover - 仅 Windows
-                from .gate import _win32_lock
+                from .gate import WINDOWS_LOCK_VIOLATION_ERRNO, _win32_lock
 
-                _win32_lock(descriptor, exclusive=True)
+                # LockFileEx 带 FAIL_IMMEDIATELY，与 flock(LOCK_EX) 的阻塞语义
+                # 不同；这里轮询重试直到拿到锁，避免并发写入方直接抛 OSError。
+                while True:
+                    try:
+                        _win32_lock(descriptor, exclusive=True)
+                        break
+                    except OSError as exc:
+                        if exc.errno != WINDOWS_LOCK_VIOLATION_ERRNO:
+                            raise
+                        time.sleep(0.01)
             locked = True
             # 复核路径指向的仍是自己锁住的 inode：期间被 unlink 过就重来，
             # 否则我们可能和另一个进程同时处于"临界区"。

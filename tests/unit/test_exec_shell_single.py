@@ -6,6 +6,7 @@ node registry and asserts dispatcher / parser / service wiring exist.
 from __future__ import annotations
 
 import asyncio
+import os
 import unittest
 
 from node_agent.protocol.actions import get_all_actions, needs_signature
@@ -83,11 +84,12 @@ class TestExecShellSingleService(unittest.TestCase):
 
         fake = _FakeClient()
         service = ExecShellSingleService(fake, command_policy={"strict": False})
+        echo_command = "cmd /c echo hello" if os.name == "nt" else "echo hello"
 
         async def _run():
             await service.execute(
                 request_id="rq-1",
-                shell="echo hello",
+                shell=echo_command,
                 base_path="/",
                 timeout_seconds=10,
                 capture_stdout=True,

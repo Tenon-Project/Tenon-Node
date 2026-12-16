@@ -314,6 +314,7 @@ class ExecuteRegressionTests(unittest.IsolatedAsyncioTestCase):
                         None,
                         "echo hello",
                     )
+                    service.close()
 
                 args, kwargs = popen.call_args
                 self.assertEqual(args[0], ["echo", "hello"])
@@ -347,6 +348,7 @@ class ExecuteRegressionTests(unittest.IsolatedAsyncioTestCase):
                         "44444444-4444-4444-4444-444444444444",
                         None,
                     )
+                    service.close()
 
                 args, kwargs = popen.call_args
                 self.assertEqual(args[0], ["echo", "hello"])
@@ -550,6 +552,8 @@ class NetworkBoundaryRegressionTests(unittest.IsolatedAsyncioTestCase):
             validate_loopback_tcp_target("192.168.1.10", 3389)
 
     def test_terminal_ssh_target_must_be_loopback(self):
+        if os.name == "nt":
+            self.skipTest("Windows 终端使用本地 WinPTY，不经过 Paramiko SSH 路径")
         service = TerminalService()
         with patch("paramiko.SSHClient") as ssh_client:
             self.assertFalse(service._ssh_connect("192.168.1.10", 22, "root", "secret", False))

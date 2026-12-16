@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import os
 import tempfile
 import tarfile
 import time
@@ -69,7 +70,10 @@ def _sign_plugin_directory(plugin_root: Path, plugin_id: str, version: str) -> d
     plugin_root.joinpath(".panel-bundle.tar.gz").write_bytes(bundle)
     return {
         "safe": {"load_plugins": True},
-        "plugin_runtime": {"trusted_signing_keys": [f"test-publisher:{public_key}"]},
+        "plugin_runtime": {
+            "trusted_signing_keys": [f"test-publisher:{public_key}"],
+            "worker_require_os_sandbox": os.name != "nt",
+        },
     }
 
 
@@ -287,6 +291,7 @@ class PluginActionRegistrationTests(unittest.TestCase):
         asyncio.run(plugin.send_to_server("state_changed", {"status": "ok"}))
         self.assertEqual(sent[0]["action"], "plugin:sample-runtime:state_changed")
 
+    @unittest.skipIf(os.name == "nt", "Windows 无节点插件 OS 沙箱，插件运行时按设计不可用")
     def test_plugin_manager_registers_and_unloads_manifest_actions(self) -> None:
         """插件加载/卸载必须驱动协议注册表生命周期。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -331,6 +336,7 @@ class PluginActionRegistrationTests(unittest.TestCase):
             manager.unload_plugin(self.plugin_id)
             self.assertNotIn("plugin:sample-runtime:prepare", get_all_actions())
 
+    @unittest.skipIf(os.name == "nt", "Windows 无节点插件 OS 沙箱，插件运行时按设计不可用")
     def test_duplicate_load_after_reconnect_preserves_registration(self) -> None:
         """tunnel 重连触发重复加载时不得误注销仍在服务的旧注册。
 

@@ -40,6 +40,70 @@ async def test_windows_defender_rules_are_mapped_from_powershell_json(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_windows_defender_rules_parse_powershell_5_1_enabled_enum(monkeypatch) -> None:
+    """PS 5.1 将 Enabled 序列化为 1/2，不能把禁用规则误报为启用。"""
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
+    runner = FakeRunner(
+        '[{"Name":"sm-on","DisplayName":"On","Enabled":1,"Direction":"Inbound","Action":"Allow","Protocol":"TCP","LocalPort":"443"},'
+        '{"Name":"sm-off","DisplayName":"Off","Enabled":2,"Direction":"Inbound","Action":"Allow","Protocol":"TCP","LocalPort":"8443"}]'
+    )
+    manager = FirewallManager("windows_defender", runner=runner)
+
+    rules = await manager.list_rules()
+
+    by_id = {rule.rule_id: rule for rule in rules}
+    assert by_id["sm-on"].enabled is True
+    assert by_id["sm-off"].enabled is False
+
+
+@pytest.mark.asyncio
+async def test_windows_rules_batch_port_filters_and_parse_direction_action_enums(monkeypatch) -> None:
+    """整机规则列表必须批量取 port filter（逐条查询实机 37s 超时）。"""
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
+    runner = FakeRunner(
+        '[{"Name":"sm-in","DisplayName":"In","Enabled":1,"Direction":1,"Action":2,"Protocol":"TCP","LocalPort":"443"},'
+        '{"Name":"sm-out","DisplayName":"Out","Enabled":2,"Direction":2,"Action":4,"Protocol":"Any","LocalPort":"Any"}]'
+    )
+
+    rules = await FirewallManager("windows_defender", runner=runner).list_rules()
+
+    script = base64.b64decode(runner.argv[0][4]).decode("utf-16le")
+    assert "Get-NetFirewallPortFilter -PolicyStore ActiveStore" in script
+    assert "-AssociatedNetFirewallRule" not in script
+    by_id = {rule.rule_id: rule for rule in rules}
+    assert by_id["sm-in"].direction == "in" and by_id["sm-in"].action == "allow"
+    assert by_id["sm-in"].enabled is True
+    assert by_id["sm-out"].direction == "out" and by_id["sm-out"].action == "deny"
+    assert by_id["sm-out"].enabled is False
+
+
+@pytest.mark.asyncio
+async def test_windows_restore_converts_enabled_enum_to_bool(monkeypatch) -> None:
+    """快照恢复不能用 [bool]2（会得到 True）把禁用规则重新启用。"""
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
+    runner = FakeRunner()
+    snapshot = '[{"Name":"sm-fw-off","DisplayName":"Off","Direction":"Inbound","Action":"Allow","Enabled":2,"Protocol":"6","LocalPort":"8443","RemoteAddress":"Any"}]'
+
+    await FirewallManager("windows_defender", runner=runner)._restore(snapshot)
+
+    script = base64.b64decode(runner.argv[0][4]).decode("utf-16le")
+    assert "Enabled=(([string]$row.Enabled).ToLower() -eq 'true' -or [string]$row.Enabled -eq '1')" in script
+    assert "Enabled=([bool]$row.Enabled)" not in script
+
+
+@pytest.mark.asyncio
+async def test_windows_powershell_scripts_switch_stdout_to_utf8(monkeypatch) -> None:
+    """PowerShell 5.1 默认 GBK stdout 会让中文服务名/规则名变成乱码。"""
+    monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
+    runner = FakeRunner("[]")
+
+    await FirewallManager("windows_defender", runner=runner).list_rules()
+
+    script = base64.b64decode(runner.argv[0][4]).decode("utf-16le")
+    assert script.startswith("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);")
+
+
+@pytest.mark.asyncio
 async def test_windows_defender_write_uses_encoded_json_not_raw_rule_text(monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "powershell.exe" if name == "powershell" else None)
     runner = FakeRunner()

@@ -124,7 +124,9 @@ class PluginWorkerPolicy:
                 1024 * 1024,
             ),
             sandbox_user=sandbox_user,
-            require_os_sandbox=bool(runtime.get("worker_require_os_sandbox", True)),
+            # Windows 没有 seccomp/sandbox 实现：运行时强制要求 OS 沙箱，
+            # 不依赖 doctor 或配置项，避免 worker_require_os_sandbox=false 绕过。
+            require_os_sandbox=True if sys.platform == "win32" else bool(runtime.get("worker_require_os_sandbox", True)),
         )
 
     def child_payload(self) -> dict[str, object]:
@@ -284,6 +286,13 @@ class PluginWorkerSupervisor:
             for key, value in os.environ.items()
             if key in {"PATH", "LANG", "LC_ALL", "PYTHONUTF8", "SYSTEMROOT", "WINDIR"}
         }
+        if os.name == "nt":
+            # Windows 的 pathlib/tempfile 依赖这些系统变量，缺失会让
+            # Path.home() 抛 RuntimeError 并导致工作进程在 import 阶段崩溃。
+            for key in ("USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP"):
+                value = os.environ.get(key)
+                if value:
+                    environment[key] = value
         environment["PYTHONUNBUFFERED"] = "1"
         process = subprocess.Popen(
             [

@@ -100,8 +100,9 @@ class SwitchLeaseTests(unittest.TestCase):
                 self.assertTrue((root / "data" / ".storage_switch.lock").is_file())
                 self.assertTrue((root / "data" / ".storage_switching").is_file())
                 self.assertFalse((data_root / ".storage_switch.lock").exists())
-                lock_mode = os.stat(root / "data" / ".storage_switch.lock").st_mode & 0o777
-                self.assertEqual(lock_mode, 0o600)
+                if os.name != "nt":
+                    lock_mode = os.stat(root / "data" / ".storage_switch.lock").st_mode & 0o777
+                    self.assertEqual(lock_mode, 0o600)
             finally:
                 release_switch(data_root, request_id="r1")
                 lease.release()
@@ -868,6 +869,7 @@ class CrashTokenTakeoverTests(unittest.TestCase):
             )
             self.assertFalse(read_switch_marker(root))
 
+    @unittest.skipIf(os.name == "nt", "Windows 不允许 os.replace 覆盖仍被打开的文件")
     def test_release_does_not_delete_another_owners_token(self) -> None:
         """释放时必须校验 inode：删别人的令牌等于把锁凭空打开。
 
@@ -929,7 +931,8 @@ class DegradedMarkerTests(unittest.TestCase):
         with _InstallRoot() as root:
             write_degraded_marker(root, reason="x")
             try:
-                self.assertEqual(os.stat(degraded_path(root)).st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual(os.stat(degraded_path(root)).st_mode & 0o777, 0o600)
             finally:
                 clear_degraded_marker(root)
 

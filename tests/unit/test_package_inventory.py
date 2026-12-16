@@ -34,3 +34,23 @@ def test_package_inventory_rejects_failed_fixed_command():
             assert "失败" in str(exc)
         else:
             raise AssertionError("failed package command must not produce an inventory")
+
+
+def test_package_cache_preview_survives_missing_home(monkeypatch) -> None:
+    """净化环境无法解析 home 时缓存预览返回空集合而不是抛错。"""
+    from pathlib import Path
+
+    from node_agent.services import package_cache_preview
+
+    def no_home(cls):
+        del cls
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", classmethod(no_home))
+
+    assert package_cache_preview._home_directory() is None
+    if package_cache_preview.sys.platform.startswith("linux"):
+        assert package_cache_preview._platform_sources() == ()
+    preview = package_cache_preview.collect_package_cache_preview()
+    assert preview["platform"]
+    assert isinstance(preview["sources"], list)

@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -92,6 +93,7 @@ def _make_device_port(
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs by-id 路径语义")
 def test_device_access_rejects_arbitrary_paths_and_unenumerated_devices(tmp_path: Path) -> None:
     """device.access 必须拒绝任意路径、非枚举设备及 udev 规则注入字符。"""
     dev_root, sys_root = _mock_devices(tmp_path)
@@ -223,14 +225,18 @@ def test_service_managed_rejects_unverified_tampered_system_and_symlink_binaries
                 env_allowlist=(),
             ))
 
-        # 2. 系统外部二进制 (/bin/sh)
+        # 2. 系统外部二进制（放在 owner 根之外的普通可执行文件；/bin/sh 在
+        #    Ubuntu 上是指向 dash 的符号链接，会先命中符号链接检查）
+        outside_bin = tmp_path.parent / f"{tmp_path.name}-outside-bin"
+        outside_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        outside_bin.chmod(0o755)
         with pytest.raises(PermissionError, match="owner 工作区"):
             asyncio.run(port.start_managed_service(
                 service_id="svc-sys",
                 scope="workload",
                 resource_id="svc-w",
                 cwd="bin",
-                argv=("/bin/sh", "-c", "sleep 1"),
+                argv=(str(outside_bin),),
                 env={},
                 env_allowlist=(),
             ))

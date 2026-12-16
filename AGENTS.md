@@ -236,6 +236,7 @@ python scripts/check_dynamic_usage.py
 ## Gotchas
 
 - `requirements.txt` uses platform markers: `paramiko` is excluded on Windows, `pywinpty` is Windows-only.
+- Windows 节点不支持节点插件 OS 沙箱（无 seccomp/sandbox）：`safe.load_plugins` 必须保持 `false`，`doctor` 会明确拒绝启用插件。Windows 终端走 WinPTY，其余节点能力与 Linux/macOS 保持一致。
 - Platform behavior matters. Keep Linux, Windows, and LoongArch paths explicit in platform adapters.
 - `data/`, `logs/`, terminal recordings, downloads, and SQLite DB are runtime artifacts.
 - Existing `utils/websocket.py` catches some action errors by returning from the receive loop; refactor dispatcher should isolate per-message failures unless shutdown is intended.

@@ -38,8 +38,18 @@ def _source_size(path: Path) -> tuple[int, bool]:
     return total, False
 
 
+def _home_directory() -> Path | None:
+    """返回用户 home；净化环境缺少 HOME/USERPROFILE 时返回 None。"""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
 def _linux_sources() -> tuple[tuple[str, str, Path], ...]:
-    home = Path.home()
+    home = _home_directory()
+    if home is None:
+        return ()
     sources: list[tuple[str, str, Path]] = []
     mapping = (
         ("apt-get", "download", Path("/var/cache/apt/archives"), ("apt-get", "apt")),
@@ -62,7 +72,9 @@ def _linux_sources() -> tuple[tuple[str, str, Path], ...]:
 def _platform_sources() -> tuple[tuple[str, str, Path], ...]:
     if sys.platform.startswith("linux"):
         return _linux_sources()
-    home = Path.home()
+    home = _home_directory()
+    if home is None:
+        return ()
     if sys.platform == "darwin":
         return (("brew", "download", home / "Library" / "Caches" / "Homebrew"),) if shutil.which("brew") else ()
     if os.name == "nt":

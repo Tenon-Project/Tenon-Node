@@ -140,7 +140,7 @@ async def test_declared_dataset_is_verified_materialized_and_mounted_read_only(
     data = b"path: ./\n"
     file_hash = hashlib.sha256(data).hexdigest()
     payload: dict[str, object] = {
-        "user": f"{os.geteuid()}:{os.getegid()}",
+        "user": "0:0" if os.name == "nt" else f"{os.geteuid()}:{os.getegid()}",
         "managed_workspace": {
             "workspace_id": "job-dataset-001",
             "writable_directories": ["checkpoints"],
@@ -308,7 +308,8 @@ def test_managed_mount_uses_host_data_root_when_configured(
     monkeypatch.setattr(docker_service_module, "_managed_workspace_root", lambda: container_root / "managed_workloads")
     monkeypatch.setattr(docker_service_module, "data_root", lambda: container_root)
 
-    service = _mapping_service(tmp_path, "/var/lib/tenon/node-data")
+    host_root = tmp_path / "host-data"
+    service = _mapping_service(tmp_path, str(host_root))
 
     volumes = service._mounts_to_volumes(
         [{"type": "managed_workspace", "source": "outputs", "target": "/workspace/outputs"}],
@@ -321,7 +322,7 @@ def test_managed_mount_uses_host_data_root_when_configured(
         },
     )
 
-    assert list(volumes) == ["/var/lib/tenon/node-data/managed_workloads/job-abc/outputs"]
+    assert list(volumes) == [str(host_root / "managed_workloads" / "job-abc" / "outputs")]
 
 
 @pytest.mark.parametrize("host_root", ["", "relative", "/srv/../etc"])
@@ -372,7 +373,8 @@ def test_host_data_root_mapping_rejects_paths_outside_the_data_root(
     outside.write_bytes(b"x")
     monkeypatch.setattr(docker_service_module, "data_root", lambda: container_root)
 
-    service = _mapping_service(tmp_path, "/var/lib/tenon/node-data")
+    host_root = tmp_path / "host-data"
+    service = _mapping_service(tmp_path, str(host_root))
 
     assert service._resolve_host_mount_path(outside) == outside
 
@@ -700,4 +702,5 @@ def test_remove_path_keeps_shared_parent_permissions(
     service._remove_path(target)
 
     assert not target.exists()
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o750
+    if os.name != "nt":
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o750

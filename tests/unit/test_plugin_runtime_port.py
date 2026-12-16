@@ -130,6 +130,18 @@ def test_workspace_rejects_path_escape(runtime_port) -> None:
         port.resolve_path("workload", "job-1", "../outside")
 
 
+@pytest.mark.parametrize("value", ["C:foo", "C:/foo", "/foo", "\\foo", "sub/C:foo"])
+def test_validate_relative_rejects_windows_drive_and_root_relative(value: str) -> None:
+    """盘符相对/根相对路径在 Windows 拼接后会跳出 owner 根，必须拒绝。"""
+    with pytest.raises(SecurityError):
+        NodePluginRuntimePort._validate_relative(value)
+
+
+def test_validate_relative_normalizes_to_posix() -> None:
+    """合法相对路径统一以 ``/`` 分隔返回，跨平台输出稳定。"""
+    assert NodePluginRuntimePort._validate_relative("a/b/c.txt") == "a/b/c.txt"
+
+
 def test_archive_link_target_cannot_escape_owner_workspace(runtime_port) -> None:
     """即使显式允许链接，链接目标也不得逃逸解包根目录。"""
     port, _websocket = runtime_port
@@ -186,6 +198,7 @@ def test_process_rejects_undeclared_output_action(runtime_port) -> None:
         ))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux setpriv 降权路径")
 def test_restricted_process_grants_workdir_to_isolated_user(runtime_port, monkeypatch) -> None:
     """降权启动前仅把当前 workload 工作目录交给独立用户。"""
     port, _websocket = runtime_port
@@ -1002,6 +1015,7 @@ def _create_mock_linux_devices(base: Path) -> tuple[Path, Path]:
     return dev_root, sys_root
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs 设备名与 udev 规则语义")
 def test_device_enumerate_returns_frozen_dataclass_and_by_id_mapping(tmp_path: Path) -> None:
     """device.enumerate 应返回冻结 dataclass 并正确解析串口 by-id 与 USB sysfs 属性。"""
     from dataclasses import FrozenInstanceError
@@ -1065,6 +1079,7 @@ def test_device_enumerate_returns_unsupported_on_non_linux(tmp_path: Path) -> No
             asyncio.run(port.close())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs 设备名与 udev 规则语义")
 def test_device_access_grant_reload_and_revoke(tmp_path: Path) -> None:
     """device.access 应原子写入 owner 前缀 udev 规则、重载并支持按 owner 回收。"""
     from node_agent.plugins.device_runtime import CommandOutcome
@@ -1123,6 +1138,7 @@ def test_device_access_grant_reload_and_revoke(tmp_path: Path) -> None:
         asyncio.run(port.close())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs 设备名与 udev 规则语义")
 def test_device_access_auto_creates_nut_account_only_when_configured(tmp_path: Path) -> None:
     """nut 账号缺失时，仅在配置允许时创建系统账号，否则返回明确错误。"""
     from node_agent.plugins.device_runtime import CommandOutcome
@@ -1220,6 +1236,7 @@ class _FakeDownloadSession:
         return _FakeDownloadResponse(self._mapping[url])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shebang 可执行制品；Windows 不识别")
 def test_service_managed_backoff_restart_and_takeover(tmp_path: Path) -> None:
     """service.managed 应验证制品哈希、指数退避重启并支持 Agent 重启后接管。"""
     import hashlib
@@ -1391,6 +1408,7 @@ def test_system_power_delayed_shutdown_and_cancel(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs 设备枚举")
 def test_worker_process_remote_port_returns_frozen_device_dataclass(tmp_path: Path) -> None:
     """隔离工作进程通过 _RemoteRuntimePort 调用 enumerate_devices 应收到冻结 dataclass。"""
     import base64
@@ -1477,6 +1495,7 @@ def test_worker_process_remote_port_returns_frozen_device_dataclass(tmp_path: Pa
         "plugin_runtime": {
             "trusted_signing_keys": [f"test-publisher:{public_key}"],
             "data_root": str(tmp_path / "data"),
+            "worker_require_os_sandbox": os.name != "nt",
         },
     }
     manager = NodePluginManager()
@@ -1607,6 +1626,7 @@ def test_download_default_limit_path(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux sysfs 设备枚举")
 def test_remote_runtime_port_rpc_roundtrip(tmp_path: Path) -> None:
     """_RemoteRuntimePort 与 PluginWorkerSupervisor._invoke_runtime 应对新能力完成 JSON-RPC 往返。"""
     import json
@@ -1713,6 +1733,7 @@ def test_remote_runtime_port_rpc_roundtrip(tmp_path: Path) -> None:
         asyncio.run(host_port.close())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 无节点插件 OS 沙箱，插件运行时按设计不可用")
 def test_worker_process_remote_port_text_ipc_e2e(tmp_path: Path) -> None:
     """真实隔离 Worker 进程经 stdin/stdout JSON-RPC 调用 _RemoteRuntimePort.write_text/read_text。"""
     import base64
@@ -1796,6 +1817,7 @@ def test_worker_process_remote_port_text_ipc_e2e(tmp_path: Path) -> None:
         "plugin_runtime": {
             "trusted_signing_keys": [f"test-publisher:{public_key}"],
             "data_root": str(tmp_path / "data"),
+            "worker_require_os_sandbox": os.name != "nt",
         },
     }
     manager = NodePluginManager()
@@ -2007,3 +2029,16 @@ def test_remote_runtime_port_send_wol_rpc_roundtrip(tmp_path: Path) -> None:
         ]
     finally:
         asyncio.run(host_port.close())
+
+
+def test_windows_worker_policy_forces_os_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows 无 OS 沙箱实现：配置关掉也必须被运行时强制改回 true。"""
+    from node_agent.plugins import process_runtime
+
+    monkeypatch.setattr(process_runtime.sys, "platform", "win32")
+    policy = process_runtime.PluginWorkerPolicy.from_config(
+        lambda: {"plugin_runtime": {"worker_require_os_sandbox": False}},
+    )
+
+    assert policy.require_os_sandbox is True
+    assert policy.child_payload()["require_os_sandbox"] is True

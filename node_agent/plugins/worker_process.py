@@ -621,6 +621,11 @@ def _apply_os_sandbox(policy: Mapping[str, object]) -> str:
             return _apply_linux_seccomp()
         if sys.platform == "darwin":
             return _apply_macos_sandbox()
+        if sys.platform == "win32":
+            raise RuntimeError(
+                "Windows 平台不支持节点插件 OS 沙箱，禁止加载插件；"
+                "请保持 safe.load_plugins=false"
+            )
         raise RuntimeError(f"当前平台不支持节点插件 OS 沙箱: {sys.platform}")
     except Exception:
         if required:

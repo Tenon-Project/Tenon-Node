@@ -6,6 +6,7 @@ envelope already strips the outer ``action``/``_sign`` wrapper).
 """
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -762,7 +763,7 @@ def parse_artifact_upload(data: Any) -> ArtifactUploadPayload:
     local_path = str(d.get("local_path") or "").strip()
     if not local_path:
         raise ValueError("local_path is required")
-    if not local_path.startswith("/"):
+    if not os.path.isabs(local_path):
         raise ValueError("local_path must be absolute")
     if "\x00" in local_path:
         raise ValueError("local_path contains NUL byte")

@@ -11,7 +11,22 @@ import re
 from pathlib import Path
 
 from .contracts import ManagementError, SERVICE_NAME_RE, ServiceRecord
-from .runner import CommandRunner
+from .runner import POWERSHELL_UTF8_PREFIX, CommandRunner
+
+
+def _windows_console_encoding() -> str:
+    """返回控制台工具（sc.exe）使用的 OEM 代码页编码名。"""
+    import codecs
+    import locale
+
+    try:
+        import ctypes
+
+        codec = f"cp{int(ctypes.windll.kernel32.GetOEMCP())}"
+        codecs.lookup(codec)
+        return codec
+    except (AttributeError, OSError, LookupError, ValueError):
+        return locale.getpreferredencoding(False) or "utf-8"
 
 
 def _service_status(raw: str) -> str:
@@ -133,10 +148,12 @@ class ServiceManager:
         powershell = shutil.which("powershell") or shutil.which("pwsh")
         if not powershell:
             raise ManagementError("unsupported_backend", "sc.exe 回退不提供全量服务枚举；请按服务标识查询")
-        script = "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,ProcessId,PathName,Description | ConvertTo-Json -Compress"
+        script = POWERSHELL_UTF8_PREFIX + "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,ProcessId,PathName,Description | ConvertTo-Json -Compress"
         result = await self.runner.checked((powershell, "-NoProfile", "-NonInteractive", "-Command", script))
-        import json
-        rows = json.loads(result.stdout or "[]")
+        try:
+            rows = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise ManagementError("operation_failed", "Windows 服务列表返回了无效的结构化数据") from exc
         if isinstance(rows, dict): rows = [rows]
         return [ServiceRecord(str(row.get("Name", "")), str(row.get("Name", "")), str(row.get("DisplayName", "")), _service_status(str(row.get("State", ""))), str(row.get("StartMode", "unknown")).lower(), "windows_scm", description=str(row.get("Description", "")), raw_status=str(row.get("State", "")), pid=int(row["ProcessId"]) if isinstance(row.get("ProcessId"), int) and row["ProcessId"] else None, command=str(row.get("PathName", "")), supports=("start", "stop", "restart", "enable", "disable")) for row in rows if row.get("Name")]
 
@@ -155,7 +172,12 @@ class ServiceManager:
         return executable
 
     async def _windows_sc_detail(self, service_id: str) -> ServiceRecord:
-        result = await self.runner.run((self._sc_executable(), "query", service_id), timeout=20)
+        # sc.exe 按系统 OEM 代码页输出（中文 Windows 为 GBK），不能按 UTF-8 解码。
+        result = await self.runner.run(
+            (self._sc_executable(), "query", service_id),
+            timeout=20,
+            encoding=_windows_console_encoding(),
+        )
         combined = f"{result.stdout}\n{result.stderr}"
         if result.returncode:
             if re.search(r"\b1060\b", combined):

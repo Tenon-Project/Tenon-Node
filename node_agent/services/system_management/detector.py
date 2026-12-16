@@ -31,6 +31,35 @@ def _os_release(paths: tuple[Path, ...] = (Path("/etc/os-release"), Path("/usr/l
     return {}
 
 
+def _windows_service_running(value: object) -> bool:
+    """PowerShell 5.1 将 ServiceControllerStatus 序列化为枚举整数（Running=4）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 4
+    return str(value).strip().lower() in {"running", "4"}
+
+
+def _windows_firewall_profile_disabled(raw: str) -> bool:
+    """解析 Get-NetFirewallProfile 的 Enabled 字段（PowerShell 5.1 为 1/0）。"""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return '"enabled":false' in raw.lower().replace(" ", "")
+    rows = parsed if isinstance(parsed, list) else [parsed]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        enabled = row.get("Enabled")
+        if enabled is False:
+            return True
+        if isinstance(enabled, int) and not isinstance(enabled, bool) and enabled == 0:
+            return True
+        if isinstance(enabled, str) and enabled.strip().lower() in {"false", "0"}:
+            return True
+    return False
+
+
 class CapabilityProbe:
     """只运行固定、只读探针；缓存可减少握手与列表刷新负担。"""
 
@@ -190,15 +219,19 @@ class CapabilityProbe:
             firewall_service_code, firewall_service_json, _ = self._run((ps, "-NoProfile", "-NonInteractive", "-Command", "Get-Service MpsSvc -ErrorAction Stop|Select-Object Status|ConvertTo-Json -Compress"), 5)
             try:
                 service_status = json.loads(firewall_service_json).get("Status", "")
-            except (AttributeError, json.JSONDecodeError):
+            except (AttributeError, json.JSONDecodeError, TypeError):
                 service_status = ""
+            service_running = _windows_service_running(service_status)
             required = {"Get-NetFirewallRule", "New-NetFirewallRule", "Remove-NetFirewallRule", "Set-NetFirewallRule", "Get-NetFirewallProfile", "Get-NetFirewallPortFilter", "Set-NetFirewallPortFilter", "Get-NetFirewallAddressFilter", "Set-NetFirewallAddressFilter"}
-            if net_code == 0 and required.issubset(set(net_commands.split())) and profile_code == 0 and bool(profile_json.strip()) and active_code == 0 and bool(active_json.strip()) and firewall_service_code == 0 and str(service_status).lower() == "running":
+            if net_code == 0 and required.issubset(set(net_commands.split())) and profile_code == 0 and bool(profile_json.strip()) and active_code == 0 and bool(active_json.strip()) and firewall_service_code == 0 and service_running:
                 firewall = "windows_defender"
-                if '"enabled":false' in profile_json.lower().replace(" ", ""):
+                if _windows_firewall_profile_disabled(profile_json):
                     reasons.append("windows_defender_disabled")
             else:
-                reasons.append("windows_defender_service_stopped" if firewall_service_code == 0 and service_status else "windows_defender_not_ready")
+                if firewall_service_code == 0 and service_status not in ("", None) and not service_running:
+                    reasons.append("windows_defender_service_stopped")
+                else:
+                    reasons.append("windows_defender_not_ready")
         if not service:
             service = "windows_sc" if self._which("sc.exe") or self._which("sc") else ""
         if not firewall and self._which("netsh"):

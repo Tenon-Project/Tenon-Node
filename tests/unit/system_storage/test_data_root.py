@@ -28,6 +28,7 @@ def _make_tree(root: Path, scope: str, resource: str, *, files: int = 1, size: i
 
 
 class ValidateDataRootTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX 绝对路径语义")
     def test_absolute_path_accepted_and_trailing_slash_trimmed(self) -> None:
         self.assertEqual(validate_data_root("/data/sm-runtime/"), "/data/sm-runtime")
 
@@ -73,6 +74,7 @@ class ValidateDataRootTests(unittest.TestCase):
                 with self.assertRaises(DataRootError):
                     validate_data_root(value)
 
+    @unittest.skipIf(os.name == "nt", "POSIX 绝对路径语义")
     def test_normal_subdirectory_still_accepted(self) -> None:
         """正常子目录不能被误伤：``/mnt/data``、``/mnt`` 都应通过。"""
         self.assertEqual(validate_data_root("/mnt/data"), "/mnt/data")
@@ -638,6 +640,7 @@ class LeaseReclaimRaceTests(unittest.TestCase):
             self.assertTrue(expired.exists(), "目录必须保留")
             self.assertTrue((expired / data_root_module.LEASE_MARKER_NAME).exists())
 
+    @unittest.skipIf(os.name == "nt", "探测逻辑依赖 POSIX flock 非阻塞语义")
     def test_delete_holds_resource_lock_while_rmtree_runs(self) -> None:
         """``rmtree`` 必须在资源锁临界区内执行，与写入方真正互斥。
 
@@ -1899,3 +1902,28 @@ class ClaimOwnerLivenessTests(unittest.TestCase):
             data_root_module._pid_alive(_os.getpid()),
             "POSIX 分支把活进程判死了",
         )
+
+
+def test_windows_resource_lock_retries_while_held(monkeypatch) -> None:
+    """Windows LockFileEx 非阻塞失败（errno 33）必须轮询重试而不是直接抛错。"""
+    from node_agent.services.system_storage import data_root as data_root_module
+    from node_agent.services.system_storage import gate as gate_module
+
+    with tempfile.TemporaryDirectory() as directory:
+        resource = Path(directory) / "workload" / "res-win-lock"
+        resource.mkdir(parents=True)
+        attempts: list[bool] = []
+
+        def fake_lock(_descriptor: int, *, exclusive: bool) -> None:
+            attempts.append(exclusive)
+            if len(attempts) < 3:
+                raise OSError(33, "锁被占用")
+
+        monkeypatch.setattr(data_root_module, "fcntl", None)
+        monkeypatch.setattr(gate_module, "_win32_lock", fake_lock)
+        monkeypatch.setattr(gate_module, "_win32_unlock", lambda _descriptor: None)
+
+        with data_root_module.resource_lock(resource) as existed:
+            assert existed is True
+
+        assert attempts == [True, True, True]

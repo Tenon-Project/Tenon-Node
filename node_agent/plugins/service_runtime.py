@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import json
 import os
-import pwd
 import re
 import signal as signal_module
 import time
@@ -14,6 +13,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import pwd
+except ImportError:  # Windows 没有 POSIX 账户数据库
+    pwd = None
+
+from node_agent.plugins.platform_utils import current_euid
 from node_agent.protocol.actions import get_all_actions
 from utils.security import SecurityError, validate_sha256
 
@@ -35,6 +40,7 @@ _BLOCKED_ENV_KEYS = frozenset({
 _HASH_CHUNK_BYTES = 1024 * 1024
 _TERMINATE_GRACE_SECONDS = 3.0
 _TAKEOVER_POLL_INTERVAL_SECONDS = 0.5
+_FORCE_SIGNAL = getattr(signal_module, "SIGKILL", signal_module.SIGTERM)
 
 
 def _atomic_write_json(path: Path, payload: object, *, mode: int = 0o600) -> None:
@@ -329,7 +335,7 @@ class ManagedServiceSupervisor:
         self._artifact_ledger = artifact_ledger
         self._config_getter = config_getter
         self._websocket = websocket
-        self._euid_getter = euid_getter or os.geteuid
+        self._euid_getter = euid_getter or current_euid
         self._read_start_time_ns = process_identity_reader or read_process_start_time_ns
         self._pid_alive = pid_alive_checker or _pid_exists
         self._services: dict[str, _LiveManagedService] = {}
@@ -571,6 +577,8 @@ class ManagedServiceSupervisor:
         """构造实际启动参数与可选的 POSIX 降权 kwargs。"""
         if not run_as_user:
             return argv, {}
+        if pwd is None:
+            raise RuntimeError("当前平台不支持以 POSIX 用户降权启动托管服务")
         try:
             account = pwd.getpwnam(run_as_user)
         except KeyError as exc:
@@ -953,12 +961,12 @@ class ManagedServiceSupervisor:
                     if process is not None:
                         process.kill()
                     else:
-                        os.kill(pid, signal_module.SIGKILL)
+                        os.kill(pid, _FORCE_SIGNAL)
                 else:
                     try:
-                        os.killpg(os.getpgid(pid), signal_module.SIGKILL)
+                        os.killpg(os.getpgid(pid), _FORCE_SIGNAL)
                     except OSError:
-                        os.kill(pid, signal_module.SIGKILL)
+                        os.kill(pid, _FORCE_SIGNAL)
             if process is not None:
                 with contextlib.suppress(Exception):
                     await process.wait()

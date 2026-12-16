@@ -66,7 +66,17 @@ _RESOURCE_FLAGS = {
     "compose": "docker_compose_manage",
 }
 _DAEMON_CONFIG_PATH = Path("/etc/docker/daemon.json")
-_DOCKER_AUTH_CONFIG_PATH = Path.home() / ".docker" / "config.json"
+
+
+def _docker_auth_config_path() -> Path:
+    """返回 Docker 登录配置路径；净化环境缺 HOME 时退回节点数据目录。"""
+    try:
+        return Path.home() / ".docker" / "config.json"
+    except RuntimeError:
+        return data_root() / "docker" / "config.json"
+
+
+_DOCKER_AUTH_CONFIG_PATH = _docker_auth_config_path()
 _REGISTRY_SYNC_STATE_FILE = "registry_sync_state.json"
 _COMPOSE_BASE_DIR = Path("data/docker_compose")
 _COMPOSE_READ_OPERATIONS = {"list", "ps", "logs", "config"}

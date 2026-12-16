@@ -221,7 +221,16 @@ class _FixedLimitsService(ProcessSnapshotService):
         return 2, 1000
 
 
-def test_proc_collector_reads_single_stat_file_per_process(tmp_path: Path) -> None:
+def _force_no_windows_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在 Windows 上模拟 Linux/psutil 回退时屏蔽原生 Windows 快路径。"""
+    monkeypatch.setattr(process_snapshot_module, "query_windows_process_records", lambda: None)
+
+
+def test_proc_collector_reads_single_stat_file_per_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_no_windows_native(monkeypatch)
     clock = _FakeClock()
     proc_root = tmp_path / "proc"
     process_dir = proc_root / "123"
@@ -248,7 +257,11 @@ def test_proc_collector_reads_single_stat_file_per_process(tmp_path: Path) -> No
     assert second[0].cpu_percent == 25.0
 
 
-def test_proc_collector_maps_linux_state_names_to_psutil_conventions(tmp_path: Path) -> None:
+def test_proc_collector_maps_linux_state_names_to_psutil_conventions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_no_windows_native(monkeypatch)
     clock = _FakeClock()
     proc_root = tmp_path / "proc"
     process_dir = proc_root / "7"
@@ -261,7 +274,11 @@ def test_proc_collector_maps_linux_state_names_to_psutil_conventions(tmp_path: P
     assert entries[0].status == "disk-sleep"
 
 
-def test_empty_proc_root_falls_back_to_psutil(tmp_path: Path) -> None:
+def test_empty_proc_root_falls_back_to_psutil(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force_no_windows_native(monkeypatch)
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     service = _FixedLimitsService(proc_root=str(proc_root))
@@ -271,7 +288,8 @@ def test_empty_proc_root_falls_back_to_psutil(tmp_path: Path) -> None:
     assert any(entry.pid == os.getpid() for entry in entries)
 
 
-def test_psutil_fallback_returns_current_process() -> None:
+def test_psutil_fallback_returns_current_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    _force_no_windows_native(monkeypatch)
     service = ProcessSnapshotService(proc_root="/definitely-missing-proc")
 
     entries = service.get_snapshot(max_age_seconds=0.0)
@@ -283,6 +301,7 @@ def test_psutil_fallback_keeps_processes_with_denied_or_zombie_stats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """不可读 CPU 时间/僵尸进程仍必须出现在结果中（macOS/BSD/Windows 常见）。"""
+    _force_no_windows_native(monkeypatch)
 
     class _FakePsutil:
         class NoSuchProcess(Exception):
@@ -363,6 +382,7 @@ def test_psutil_fallback_keeps_processes_with_denied_or_zombie_stats(
 
 def test_psutil_fallback_uses_psutil_username_without_pwd(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows 等无 pwd 模块的平台必须继续使用 psutil 返回的域账号名。"""
+    _force_no_windows_native(monkeypatch)
 
     class _FakeProcess:
         def __init__(

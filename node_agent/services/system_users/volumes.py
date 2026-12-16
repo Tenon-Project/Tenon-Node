@@ -223,7 +223,7 @@ class BoundedVolumeManager:
             self._write(state, data)
         if data["stage"] == "copying":
             shutil.copytree(backup, path, dirs_exist_ok=True, symlinks=True)
-            if self.platform != "windows":
+            if self.platform != "windows" and os.name != "nt":
                 for parent, directories, files in os.walk(backup, followlinks=False):
                     for name in (*directories, *files):
                         source = Path(parent) / name

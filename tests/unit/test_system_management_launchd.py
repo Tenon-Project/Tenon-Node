@@ -16,8 +16,8 @@ class FakeRunner:
 
 @pytest.mark.asyncio
 async def test_launchd_uses_explicit_current_scope_and_fixed_target(monkeypatch) -> None:
-    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501)
-    monkeypatch.setattr("node_agent.services.system_management.services.os.getuid", lambda: 501)
+    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501, raising=False)
+    monkeypatch.setattr("node_agent.services.system_management.services.os.getuid", lambda: 501, raising=False)
     manager = ServiceManager("launchd", runner=FakeRunner())
 
     result = await manager.operate("user:com.example.agent", "start")
@@ -28,7 +28,7 @@ async def test_launchd_uses_explicit_current_scope_and_fixed_target(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_launchd_rejects_cross_scope_operations(monkeypatch) -> None:
-    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501)
+    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501, raising=False)
     manager = ServiceManager("launchd", runner=FakeRunner())
 
     with pytest.raises(Exception, match="自身运行域"):
@@ -37,7 +37,7 @@ async def test_launchd_rejects_cross_scope_operations(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_launchd_exited_successfully_is_inactive(monkeypatch) -> None:
-    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501)
+    monkeypatch.setattr("node_agent.services.system_management.services.os.geteuid", lambda: 501, raising=False)
 
     class InactiveRunner(FakeRunner):
         async def checked(self, argv, **_kwargs):

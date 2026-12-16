@@ -1,6 +1,7 @@
 """存储管理的安全加固测试：目标歧义、系统盘保护、迁移回滚、持久化。"""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -455,20 +456,21 @@ class RuntimeDataRootTests(unittest.TestCase):
     def test_absolute_data_root_is_used(self) -> None:
         from node_agent.plugins.runtime_port import _resolve_data_root
 
-        resolved = _resolve_data_root(lambda: {"plugin_runtime": {"data_root": "/srv/data/rt"}})
-        self.assertEqual(str(resolved), "/srv/data/rt")
+        configured = "/srv/data/rt" if os.name == "posix" else "D:\\srv\\data\\rt"
+        resolved = _resolve_data_root(lambda: {"plugin_runtime": {"data_root": configured}})
+        self.assertEqual(str(resolved), configured)
 
     def test_relative_data_root_falls_back_to_default(self) -> None:
         from node_agent.plugins.runtime_port import _resolve_data_root
 
         resolved = _resolve_data_root(lambda: {"plugin_runtime": {"data_root": "relative/path"}})
-        self.assertTrue(str(resolved).endswith("data/plugin_runtime"))
+        self.assertEqual(Path(resolved).parts[-2:], ("data", "plugin_runtime"))
 
     def test_missing_config_falls_back_to_default(self) -> None:
         from node_agent.plugins.runtime_port import _resolve_data_root
 
         resolved = _resolve_data_root(lambda: {})
-        self.assertTrue(str(resolved).endswith("data/plugin_runtime"))
+        self.assertEqual(Path(resolved).parts[-2:], ("data", "plugin_runtime"))
 
     def _actions(self, old_root: Path, *, persist, runtimes=()):
         """构造注入持久化入口的存储动作实例。"""

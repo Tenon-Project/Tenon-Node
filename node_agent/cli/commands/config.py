@@ -264,7 +264,7 @@ def validate(
 
     if problems:
         for p in problems:
-            typer.secho(f"  ✗ {p}", fg=typer.colors.RED)
+            typer.secho(f"  [FAIL] {p}", fg=typer.colors.RED)
         raise typer.Exit(code=1)
     typer.secho("配置校验通过", fg=typer.colors.GREEN)
 

@@ -8,11 +8,18 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+
+# 根目录下的这两份历史脚本在模块导入时直接执行 POSIX shell / 伪终端代码，
+# 不包含测试用例；Windows 上会在收集阶段直接失败。
+if sys.platform == "win32":
+    collect_ignore = ["test_subprocess.py", "test_terminal.py"]
 
 
 @pytest.fixture(autouse=True)

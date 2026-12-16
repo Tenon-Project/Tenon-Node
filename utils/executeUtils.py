@@ -27,6 +27,36 @@ MAX_RECORD_FILE_BYTES = 10 * 1024 * 1024
 MAX_LOG_LINE_BYTES = 4096
 
 
+def _terminate_windows_process_tree(process: subprocess.Popen, *, force: bool) -> None:
+    """终止 Windows 进程树；优先 psutil，失败时回退到主进程 terminate/kill。"""
+    try:
+        import psutil
+
+        parent = psutil.Process(process.pid)
+        for child in parent.children(recursive=True):
+            try:
+                if force:
+                    child.kill()
+                else:
+                    child.terminate()
+            except (psutil.Error, OSError):
+                continue
+        if force:
+            parent.kill()
+        else:
+            parent.terminate()
+        return
+    except Exception:
+        pass
+    try:
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+    except (ProcessLookupError, OSError):
+        pass
+
+
 class executeUtils:
     __websocket: object
     __websocket_message_queue: Queue
@@ -336,14 +366,19 @@ class executeUtils:
             return
 
         logger.info(f"中止Shell进程: {task_uuid}")
-        try:
-            pgid = os.getpgid(process.pid)
-        except (ProcessLookupError, OSError) as e:
-            logger.warning(f"获取进程组失败({task_uuid}): {e}")
-            pgid = None
+        pgid = None
+        if sys.platform != 'win32':
+            try:
+                pgid = os.getpgid(process.pid)
+            except (ProcessLookupError, OSError) as e:
+                logger.warning(f"获取进程组失败({task_uuid}): {e}")
+                pgid = None
 
-        def _terminate_group(sig: int) -> None:
+        def _terminate_group(sig: int, *, force: bool = False) -> None:
             """向整个进程组发送信号，清理子进程避免孤儿。"""
+            if sys.platform == 'win32':
+                _terminate_windows_process_tree(process, force=force)
+                return
             if pgid is not None:
                 try:
                     os.killpg(pgid, sig)
@@ -352,13 +387,7 @@ class executeUtils:
                     logger.warning(f"killpg({sig}) 失败({task_uuid}): {e}")
             # 回退：只杀主进程
             try:
-                if sys.platform == 'win32':
-                    if sig == signal.SIGTERM:
-                        process.terminate()
-                    else:
-                        process.kill()
-                else:
-                    os.kill(process.pid, sig)
+                os.kill(process.pid, sig)
             except (ProcessLookupError, OSError) as e:
                 logger.warning(f"kill({sig}) 主进程失败({task_uuid}): {e}")
 
@@ -369,7 +398,7 @@ class executeUtils:
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             logger.warning(f"进程未响应SIGTERM，强制杀死进程组({task_uuid})")
-            _terminate_group(signal.SIGKILL)
+            _terminate_group(getattr(signal, "SIGKILL", signal.SIGTERM), force=True)
 
         # 发送中止通知
         request_id = self.__request_id.get(task_uuid, "")
@@ -437,8 +466,11 @@ class executeUtils:
             if process.poll() is None:
                 # 尝试杀整个进程组，避免子进程孤儿
                 try:
-                    pgid = os.getpgid(process.pid)
-                    os.killpg(pgid, signal.SIGKILL)
+                    if sys.platform == 'win32':
+                        _terminate_windows_process_tree(process, force=True)
+                    else:
+                        pgid = os.getpgid(process.pid)
+                        os.killpg(pgid, signal.SIGKILL)
                 except (ProcessLookupError, OSError):
                     try:
                         process.kill()

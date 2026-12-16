@@ -88,8 +88,8 @@ class TestPlatformFamily:
     """平台族判定。"""
 
     def test_current_platform_maps(self) -> None:
-        """当前 CI 平台（macOS/Linux）必须落到已知族。"""
-        assert B.platform_family() in {"linux", "macos"}
+        """当前平台（macOS/Linux/Windows）必须落到已知族。"""
+        assert B.platform_family() in {"linux", "macos", "windows"}
 
     def test_unknown_platform_has_no_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """unknown 平台无后端，入口报 unsupported。"""
@@ -255,7 +255,6 @@ class TestMacOSBackendSemantics:
         """组已写入 GID 但成员写入失败时，删除本次半建组。"""
         backend = B.MacOSBackend()
         calls: list[tuple[str, ...]] = []
-        import grp
 
         def missing_group(name: str) -> None:
             """本用例没有已有组。"""
@@ -269,7 +268,9 @@ class TestMacOSBackendSemantics:
                 return B.CommandOutcome.failure("membership write failed")
             return B.CommandOutcome(ok=True)
 
-        monkeypatch.setattr(grp, "getgrnam", missing_group)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(B, "grp", SimpleNamespace(getgrnam=missing_group))
         monkeypatch.setattr(backend, "run", run)
         outcome = backend.ensure_private_group("partial-group")
         assert not outcome.ok and not outcome.recovery_required

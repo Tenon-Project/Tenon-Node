@@ -29,6 +29,15 @@ from typing import Callable
 
 from .contracts import SystemUserError
 
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows 无 POSIX 组数据库
+    grp = None
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows 无 POSIX 账户数据库
+    pwd = None
+
 #: 单条命令执行的超时。
 _COMMAND_TIMEOUT = 20
 #: 杀进程命令的超时。
@@ -101,11 +110,11 @@ class PlatformBackend:
 
     def group_exists(self, name: str) -> bool:
         """判断组是否存在；无 ``grp`` 的平台返回 False（子类覆写）。"""
-        import grp
-
+        if grp is None:
+            return False
         try:
             grp.getgrnam(name)
-        except (KeyError, OSError, ImportError):
+        except (KeyError, OSError):
             return False
         return True
 
@@ -248,8 +257,8 @@ class LinuxBackend(PlatformBackend):
         """id 命令探测（与既有隔离契约一致）。"""
         result = shutil.which("id")
         if result is None:
-            import pwd
-
+            if pwd is None:
+                return False
             try:
                 pwd.getpwnam(username)
             except (KeyError, OSError):
@@ -363,11 +372,9 @@ class MacOSBackend(PlatformBackend):
 
     def ensure_private_group(self, username: str, *, minimum: int = 1000) -> CommandOutcome:
         """创建与账户同名的独立组并返回其 GID。"""
-        import grp
-
         try:
-            entry = grp.getgrnam(username)
-        except KeyError:
+            entry = grp.getgrnam(username) if grp is not None else None
+        except (KeyError, OSError):
             entry = None
         if entry is not None:
             return CommandOutcome(ok=True, raw=str(entry.gr_gid))
@@ -438,8 +445,8 @@ class MacOSBackend(PlatformBackend):
 
     def account_exists(self, username: str) -> bool:
         """dscl read 探测。"""
-        import pwd
-
+        if pwd is None:
+            return False
         try:
             pwd.getpwnam(username)
         except (KeyError, OSError):

@@ -50,7 +50,7 @@ def doctor(
         except Exception as exc:  # 单项失败不影响其他项
             ok, detail = False, f"检查抛出异常: {exc}"
         color = typer.colors.GREEN if ok else typer.colors.RED
-        mark = "✓" if ok else "✗"
+        mark = "[OK]" if ok else "[FAIL]"
         typer.secho(f"  {mark} {detail}", fg=color)
         if not ok:
             failures += 1
@@ -100,6 +100,12 @@ def _check_config(config_path: str) -> tuple[bool, str]:
         safe = raw.get("safe") or {}
         plugin_runtime = raw.get("plugin_runtime") or {}
         if bool(safe.get("load_plugins", False)):
+            if sys.platform == "win32":
+                return (
+                    False,
+                    "Windows 平台不支持节点插件 OS 沙箱（seccomp/sandbox），"
+                    "请保持 safe.load_plugins=false",
+                )
             trusted_keys = plugin_runtime.get("trusted_signing_keys") or []
             if isinstance(trusted_keys, str):
                 trusted_keys = [item.strip() for item in trusted_keys.split(",") if item.strip()]

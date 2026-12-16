@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import grp
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import tempfile
@@ -15,6 +13,17 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import grp
+except ImportError:  # Windows 没有 POSIX 组数据库
+    grp = None
+try:
+    import pwd
+except ImportError:  # Windows 没有 POSIX 账户数据库
+    pwd = None
+
+from node_agent.plugins.platform_utils import current_euid
 
 from node_agent.plugins.runtime_contracts import (
     DeviceEnumerationResult,
@@ -252,6 +261,8 @@ AccountResolver = Callable[[str, str], tuple[bool, bool]]
 
 def _default_account_resolver(user: str, group: str) -> tuple[bool, bool]:
     """检查系统用户与组是否存在。"""
+    if pwd is None or grp is None:
+        return False, False
     try:
         pwd.getpwnam(user)
         user_exists = True
@@ -313,7 +324,7 @@ class DeviceAccessManager:
         self._sysfs_root = sysfs_root
         self._udev_rules_dir = udev_rules_dir
         self._platform_name = platform_name
-        self._euid_getter = euid_getter or os.geteuid
+        self._euid_getter = euid_getter or current_euid
         self._runner = privileged_runner or _default_privileged_runner
         self._account_resolver = account_resolver or _default_account_resolver
 
