@@ -1548,11 +1548,10 @@ def test_download_files_rejected_while_resource_is_being_reclaimed(runtime_port)
 def test_download_default_limit_matches_panel_artifact_contract() -> None:
     """默认下载上限必须与 Panel 制品契约对齐（4 GiB）。
 
-    E93 第三层根因：torch wheelhouse（2.7 GiB）是 Panel 授权签发的合法制品
-    （plugin_sdk PLUGIN_TEMP_DOWNLOAD_MAX_BYTES 与 training-core
-    storage.max_object_bytes 均为 4 GiB）；Node 侧默认上限旧值为 2 GiB，
-    导致 Panel 能签发但 Node 拒绝下载的制品区间（2–4 GiB）出现。此处钉住
-    常量，防止两侧契约再次漂移。
+    E93 第三层根因：2.7 GiB 的大 wheelhouse 是 Panel 授权签发的合法制品
+    （plugin_sdk PLUGIN_TEMP_DOWNLOAD_MAX_BYTES = 4 GiB）；Node 侧默认上限
+    旧值为 2 GiB，导致 Panel 能签发但 Node 拒绝下载的制品区间（2–4 GiB）
+    出现。此处钉住常量，防止两侧契约再次漂移。
     """
     from node_agent.plugins.runtime_port import _DEFAULT_MAX_DOWNLOAD_BYTES
 
