@@ -3,48 +3,71 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from node_agent.gen.tenon_proto.tenon.common.v1.common_pb2 import Ack
 from node_agent.gen.tenon_proto.tenon.node.v1 import process_pb2
 from node_agent.gen.tenon_proto.tenon.node.v1.process_grpc import ProcessServiceStub
 from node_agent.rpc.context import get_rpc_context
 from node_agent.rpc.proto_helpers import ack_ok
 from node_agent.rpc.registry import RpcModuleRegistry
 from node_agent.services.per_proc_gpu import PerProcessGpuService
-from utils.node import kill_process, _sanitize_str
+from node_agent.services.process_snapshot import (
+    ProcessSnapshotEntry,
+    ProcessSnapshotService,
+)
+from utils.node import kill_process
 from utils.security import coerce_int
 
 REGISTRY = RpcModuleRegistry("process")
 
+_DEFAULT_STREAM_INTERVAL_SECONDS = 2
+_MAX_STREAM_INTERVAL_SECONDS = 60
+# 单次快照可以复用 1 秒内的采集结果：多个面板同时打开时只扫描一次进程表。
+_ONESHOT_MAX_AGE_SECONDS = 1.0
 
-def _snapshot_processes() -> process_pb2.ProcessListSnapshot:
-    import psutil
+_SNAPSHOT_SERVICE = ProcessSnapshotService()
+# 进程扫描固定在单线程池执行：既保证同一进程内的扫描串行，也避免多个
+# 查看者同时拉取时占满 asyncio 默认线程池、挤掉其它节点的阻塞型 RPC。
+_SNAPSHOT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="process-snapshot")
 
-    total_memory = psutil.virtual_memory().total or 1
-    cpu_count = psutil.cpu_count() or 1
-    items: list[process_pb2.ProcessInfo] = []
-    for proc in psutil.process_iter(["pid", "name", "username", "status", "cpu_percent", "memory_info"]):
-        try:
-            with proc.oneshot():
-                info = proc.as_dict(attrs=["pid", "name", "username", "status", "cpu_percent", "memory_info"])
-            mem_info = info.get("memory_info")
-            items.append(
-                process_pb2.ProcessInfo(
-                    pid=int(info.get("pid") or 0),
-                    name=str(_sanitize_str(info.get("name")) or ""),
-                    username=str(_sanitize_str(info.get("username")) or ""),
-                    status=str(_sanitize_str(info.get("status")) or ""),
-                    cpu_percent=round(float(info.get("cpu_percent") or 0.0) / cpu_count, 1),
-                    memory_usage=round((float(mem_info.rss) / total_memory) * 100.0, 1) if mem_info else 0.0,
-                    swap_usage=int(mem_info.vms) if mem_info else 0,
-                )
-            )
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
+
+async def _build_snapshot_async(max_age_seconds: float) -> process_pb2.ProcessListSnapshot:
+    """在线程池中构建快照，避免阻塞节点事件循环。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _SNAPSHOT_EXECUTOR,
+        build_process_list_snapshot,
+        max_age_seconds,
+    )
+
+
+def build_process_list_snapshot(max_age_seconds: float = 0.0) -> process_pb2.ProcessListSnapshot:
+    """把共享快照服务的采集结果转换为 RPC 响应。
+
+    Args:
+        max_age_seconds: 可接受的缓存年龄，``0`` 表示必须重新采集。
+
+    Returns:
+        包含全部进程条目的 ``ProcessListSnapshot``。
+    """
+    entries: tuple[ProcessSnapshotEntry, ...] = _SNAPSHOT_SERVICE.get_snapshot(
+        max_age_seconds=max_age_seconds,
+    )
     return process_pb2.ProcessListSnapshot(
         timestamp_ms=int(time.time() * 1000),
-        process_list=items,
+        process_list=[
+            process_pb2.ProcessInfo(
+                pid=entry.pid,
+                name=entry.name,
+                username=entry.username,
+                status=entry.status,
+                cpu_percent=entry.cpu_percent,
+                memory_usage=entry.memory_percent,
+                swap_usage=entry.virtual_memory_bytes,
+            )
+            for entry in entries
+        ],
     )
 
 
@@ -56,10 +79,26 @@ def _snapshot_processes() -> process_pb2.ProcessListSnapshot:
     timeout_seconds=0.0,
 )
 async def stream_process_list(stream: Any) -> None:
+    """推送进程快照。
+
+    ``interval_seconds == 0`` 表示单次快照：发送一帧后正常结束流，面板轮询
+    不再依赖客户端取消来终止节点侧的采集循环。
+    """
     req: process_pb2.StreamProcessListRequest = await stream.recv_message()
-    interval = coerce_int(req.interval_seconds, 5, minimum=1, maximum=60)
+    interval = coerce_int(
+        req.interval_seconds,
+        _DEFAULT_STREAM_INTERVAL_SECONDS,
+        minimum=0,
+        maximum=_MAX_STREAM_INTERVAL_SECONDS,
+    )
+    if interval == 0:
+        snapshot = await _build_snapshot_async(_ONESHOT_MAX_AGE_SECONDS)
+        await stream.send_message(snapshot)
+        return
+
     while True:
-        snapshot = await asyncio.to_thread(_snapshot_processes)
+        # 订阅者按各自间隔拉取时复用半个间隔内的采集结果，避免重复全量扫描。
+        snapshot = await _build_snapshot_async(interval * 0.5)
         await stream.send_message(snapshot)
         await asyncio.sleep(interval)
 
@@ -75,6 +114,10 @@ async def kill_process_rpc(stream: Any) -> None:
     req: process_pb2.KillProcessRequest = await stream.recv_message()
     if req.pid:
         await kill_process(int(req.pid), bool(req.tree_mode))
+        # 终止成功后丢弃缓存，避免下一次快照仍返回已被杀掉的进程。
+        # 失效动作放进扫描线程池，避免等待扫描锁时阻塞节点事件循环。
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(_SNAPSHOT_EXECUTOR, _SNAPSHOT_SERVICE.invalidate)
     await stream.send_message(ack_ok("process kill requested"))
 
 
