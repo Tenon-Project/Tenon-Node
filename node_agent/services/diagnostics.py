@@ -61,11 +61,18 @@ def _template_snapshot(template: str, result: dict[str, object]) -> None:
     if template == "offline":
         result["uptime"] = {"boot_time": int(psutil.boot_time()) if psutil is not None else None}
     elif template == "disk":
-        result["disk_usage"] = [
-            {"mountpoint": part.mountpoint, "total": psutil.disk_usage(part.mountpoint).total,
-             "free": psutil.disk_usage(part.mountpoint).free}
-            for part in (psutil.disk_partitions(all=False)[:32] if psutil is not None else [])
-        ]
+        disk_rows: list[dict[str, object]] = []
+        for part in (psutil.disk_partitions(all=False)[:32] if psutil is not None else []):
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+            except OSError:
+                continue
+            disk_rows.append({
+                "mountpoint": part.mountpoint,
+                "total": usage.total,
+                "free": usage.free,
+            })
+        result["disk_usage"] = disk_rows
     elif template == "network":
         result["resolver_config"] = _read_fixed_text("/etc/resolv.conf", 4096)
         result["fqdn"] = socket.getfqdn()[:255]

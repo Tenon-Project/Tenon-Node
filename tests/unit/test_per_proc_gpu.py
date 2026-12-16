@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from node_agent.protocol.parsers import (
@@ -167,6 +168,51 @@ class DrainSamplesTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(service._state.buffer), 0)
         self.assertEqual(await service.drain_samples(), [])
+        await service.close()
+
+    async def test_sample_once_reuses_process_metadata_across_ticks(self):
+        class _FakeProc:
+            pid = 4242
+            usedGpuMemory = 2048
+
+        class _FakeNvml:
+            def nvmlDeviceGetCount(self):
+                return 1
+
+            def nvmlDeviceGetHandleByIndex(self, index):
+                return object()
+
+            def nvmlDeviceGetUUID(self, handle):
+                return b"GPU-1234"
+
+            def nvmlDeviceGetComputeRunningProcesses(self, handle):
+                return [_FakeProc()]
+
+            def nvmlDeviceGetProcessUtilization(self, handle, since):
+                return [SimpleNamespace(pid=4242, smUtil=30, encUtil=1, decUtil=2)]
+
+        container_reads: list[int] = []
+        job_reads: list[int] = []
+        service = PerProcessGpuService(nvml_module=_FakeNvml(), time_func=lambda: 1000.0)
+        with patch(
+            "node_agent.services.per_proc_gpu._read_process_start_time_ns",
+            return_value=123,
+        ), patch(
+            "node_agent.services.per_proc_gpu._read_container_id",
+            side_effect=lambda pid: container_reads.append(pid) or "cid-1",
+        ), patch(
+            "node_agent.services.per_proc_gpu._read_job_id_hint",
+            side_effect=lambda pid, env: job_reads.append(pid) or "job-1",
+        ):
+            await service._sample_once()
+            await service._sample_once()
+
+        self.assertEqual(container_reads, [4242])
+        self.assertEqual(job_reads, [4242])
+        samples = await service.drain_samples()
+        self.assertGreaterEqual(len(samples), 1)
+        self.assertEqual({sample["container_id"] for sample in samples}, {"cid-1"})
+        self.assertEqual({sample["job_id_hint"] for sample in samples}, {"job-1"})
         await service.close()
 
     async def test_sample_once_counts_and_warns_when_proc_pid_not_visible(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import os
 import threading
 import time
@@ -429,6 +430,305 @@ def test_psutil_fallback_uses_psutil_username_without_pwd(monkeypatch: pytest.Mo
     assert by_pid[78].status == ""
     assert by_pid[78].memory_percent == 0.0
     assert by_pid[78].cpu_percent == 0.0
+
+
+_WINDOWS_STRUCT = process_snapshot_module._WindowsSystemProcessInformation
+_WINDOWS_X64_ONLY = pytest.mark.skipif(
+    ctypes.sizeof(ctypes.c_void_p) != 8,
+    reason="Windows 原生快路径仅支持 64 位布局",
+)
+
+
+def _build_windows_process_buffer(
+    records: list[dict],
+) -> ctypes.Array:
+    """按 x64 SYSTEM_PROCESS_INFORMATION 布局构造合成缓冲区。"""
+    stride = 512
+    buffer = ctypes.create_string_buffer(stride * max(1, len(records)) + 512)
+    base = ctypes.addressof(buffer)
+    for index, record in enumerate(records):
+        offset = index * stride
+        entry = ctypes.cast(base + offset, ctypes.POINTER(_WINDOWS_STRUCT)).contents
+        entry.next_entry_offset = stride if index < len(records) - 1 else 0
+        entry.number_of_threads = 1
+        entry.create_time = int(record.get("create_time", 133_000_000_000_000_000))
+        entry.user_time = int(record.get("user_time", 10_000_000))
+        entry.kernel_time = int(record.get("kernel_time", 5_000_000))
+        entry.unique_process_id = int(record["pid"])
+        entry.working_set_size = int(record.get("working_set", 1024))
+        entry.pagefile_usage = int(record.get("pagefile", 2048))
+        image = record.get("image")
+        if image:
+            encoded = image.encode("utf-16-le")
+            string_offset = offset + 300
+            buffer[string_offset:string_offset + len(encoded)] = encoded
+            entry.image_name.length = len(encoded)
+            entry.image_name.maximum_length = len(encoded)
+            entry.image_name.buffer = base + string_offset
+        else:
+            entry.image_name.length = 0
+            entry.image_name.buffer = None
+    return buffer
+
+
+@_WINDOWS_X64_ONLY
+def test_windows_process_struct_layout_matches_win64() -> None:
+    assert ctypes.sizeof(_WINDOWS_STRUCT) == 256
+    assert _WINDOWS_STRUCT.create_time.offset == 32
+    assert _WINDOWS_STRUCT.image_name.offset == 56
+    assert _WINDOWS_STRUCT.unique_process_id.offset == 80
+    assert _WINDOWS_STRUCT.working_set_size.offset == 144
+    assert _WINDOWS_STRUCT.pagefile_usage.offset == 184
+
+
+@_WINDOWS_X64_ONLY
+def test_parse_windows_process_buffer_extracts_records_and_skips_idle() -> None:
+    buffer = _build_windows_process_buffer([
+        {"pid": 0},
+        {"pid": 4},
+        {
+            "pid": 123,
+            "image": r"C:\Windows\System32\svchost.exe",
+            "create_time": 133_000_000_123_456_789,
+            "user_time": 20_000_000,
+            "kernel_time": 5_000_000,
+            "working_set": 4096,
+            "pagefile": 8192,
+        },
+    ])
+
+    records = process_snapshot_module.parse_windows_process_buffer(buffer, len(buffer))
+
+    assert records is not None
+    assert [record.pid for record in records] == [4, 123]
+    assert records[0].name == "System"
+    svchost = records[1]
+    assert svchost.name == "svchost.exe"
+    assert svchost.create_time_ticks == 133_000_000_123_456_789
+    assert svchost.user_time_seconds == 2.0
+    assert svchost.kernel_time_seconds == 0.5
+    assert svchost.working_set_bytes == 4096
+    assert svchost.pagefile_bytes == 8192
+
+
+@_WINDOWS_X64_ONLY
+def test_parse_windows_process_buffer_rejects_corrupted_layout() -> None:
+    buffer = _build_windows_process_buffer([{"pid": 10}, {"pid": 11}])
+    first = ctypes.cast(
+        ctypes.addressof(buffer),
+        ctypes.POINTER(_WINDOWS_STRUCT),
+    ).contents
+
+    assert process_snapshot_module.parse_windows_process_buffer(buffer, 16) is None
+    first.next_entry_offset = 1
+    assert process_snapshot_module.parse_windows_process_buffer(buffer, len(buffer)) is None
+
+    first.next_entry_offset = 512
+    first.unique_process_id = 0x1_0000_0000
+    assert process_snapshot_module.parse_windows_process_buffer(buffer, len(buffer)) is None
+
+
+@_WINDOWS_X64_ONLY
+def test_parse_windows_process_buffer_ignores_out_of_range_image_name() -> None:
+    buffer = _build_windows_process_buffer([
+        {"pid": 99, "image": r"C:\svc.exe"},
+        {"pid": 100, "image": r"C:\valid.exe"},
+    ])
+    entry = ctypes.cast(
+        ctypes.addressof(buffer),
+        ctypes.POINTER(_WINDOWS_STRUCT),
+    ).contents
+    entry.image_name.buffer = ctypes.addressof(buffer) + len(buffer) + 64
+
+    records = process_snapshot_module.parse_windows_process_buffer(buffer, len(buffer))
+
+    assert records is not None
+    assert records[0].name == ""
+    assert records[1].name == "valid.exe"
+
+
+@_WINDOWS_X64_ONLY
+def test_windows_collector_uses_native_records_and_caches_usernames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    lookup_calls: list[int] = []
+
+    def _fake_lookup(pid: int) -> str:
+        lookup_calls.append(pid)
+        return "NT AUTHORITY\\SYSTEM" if pid == 4 else "DOMAIN\\worker"
+
+    def _records() -> list[process_snapshot_module.WindowsProcessRecord]:
+        return [
+            process_snapshot_module.WindowsProcessRecord(
+                pid=4,
+                name="System",
+                create_time_ticks=1000,
+                user_time_seconds=1.0,
+                kernel_time_seconds=0.5,
+                working_set_bytes=100,
+                pagefile_bytes=200,
+            ),
+            process_snapshot_module.WindowsProcessRecord(
+                pid=123,
+                name="svchost.exe",
+                create_time_ticks=2000,
+                user_time_seconds=1.0,
+                kernel_time_seconds=0.5,
+                working_set_bytes=50,
+                pagefile_bytes=80,
+            ),
+        ]
+
+    monkeypatch.setattr(process_snapshot_module, "query_windows_process_records", _records)
+    monkeypatch.setattr(process_snapshot_module, "_lookup_windows_username", _fake_lookup)
+    service = _FixedLimitsService(clock=clock, proc_root="/definitely-missing-proc")
+
+    first = service._collect_from_windows(0.0, 2, 1000)
+    assert first is not None
+    assert len(first) == 2
+    assert lookup_calls == [4, 123]
+    by_pid = {entry.pid: entry for entry in first}
+    assert by_pid[123].name == "svchost.exe"
+    assert by_pid[123].username == "DOMAIN\\worker"
+    assert by_pid[123].status == "running"
+    assert by_pid[123].cpu_percent == 0.0
+    assert by_pid[123].memory_percent == 5.0
+    assert by_pid[123].virtual_memory_bytes == 80
+
+    def _updated_records() -> list[process_snapshot_module.WindowsProcessRecord]:
+        return [
+            process_snapshot_module.WindowsProcessRecord(
+                pid=123,
+                name="svchost.exe",
+                create_time_ticks=2000,
+                user_time_seconds=1.5,
+                kernel_time_seconds=0.5,
+                working_set_bytes=50,
+                pagefile_bytes=80,
+            ),
+        ]
+
+    monkeypatch.setattr(process_snapshot_module, "query_windows_process_records", _updated_records)
+    second = service._collect_from_windows(1.0, 2, 1000)
+
+    assert lookup_calls == [4, 123]
+    assert second is not None
+    assert second[0].cpu_percent == 25.0
+
+
+def test_query_windows_process_records_returns_none_off_windows() -> None:
+    if process_snapshot_module.sys.platform == "win32":
+        pytest.skip("当前为 Windows 平台")
+    assert process_snapshot_module.query_windows_process_records() is None
+
+
+@_WINDOWS_X64_ONLY
+def test_query_windows_process_records_retries_buffer_and_parses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synthetic = _build_windows_process_buffer([{"pid": 123, "image": r"C:\svc.exe"}])
+    total_length = len(synthetic)
+    seen_sizes: list[int] = []
+
+    def _fake_query(info_class, buffer, size, returned_ptr):
+        assert info_class == 5
+        seen_sizes.append(int(size))
+        returned = ctypes.cast(returned_ptr, ctypes.POINTER(ctypes.c_uint32))
+        if len(seen_sizes) == 1:
+            returned[0] = total_length
+            return -1073741820  # STATUS_INFO_LENGTH_MISMATCH
+        ctypes.memmove(buffer, ctypes.addressof(synthetic), total_length)
+        source_entry = ctypes.cast(
+            ctypes.addressof(synthetic),
+            ctypes.POINTER(_WINDOWS_STRUCT),
+        ).contents
+        if source_entry.image_name.buffer:
+            name_offset = source_entry.image_name.buffer - ctypes.addressof(synthetic)
+            target_entry = ctypes.cast(
+                ctypes.addressof(buffer),
+                ctypes.POINTER(_WINDOWS_STRUCT),
+            ).contents
+            target_entry.image_name.buffer = ctypes.addressof(buffer) + name_offset
+        returned[0] = total_length
+        return 0
+
+    fake_ntdll = SimpleNamespace(NtQuerySystemInformation=_fake_query)
+    monkeypatch.setattr(process_snapshot_module.sys, "platform", "win32")
+    monkeypatch.setattr(
+        process_snapshot_module.sys,
+        "getwindowsversion",
+        lambda: SimpleNamespace(major=10, minor=0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        process_snapshot_module.ctypes,
+        "WinDLL",
+        lambda _name: fake_ntdll,
+        raising=False,
+    )
+
+    records = process_snapshot_module.query_windows_process_records()
+
+    assert records is not None
+    assert [record.pid for record in records] == [123]
+    assert records[0].name == "svc.exe"
+    assert len(seen_sizes) == 2
+    assert seen_sizes[1] > seen_sizes[0]
+
+
+@_WINDOWS_X64_ONLY
+def test_query_windows_process_records_returns_none_on_query_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_query(info_class, buffer, size, returned_ptr):
+        return -1073741823  # STATUS_UNSUCCESSFUL
+
+    fake_ntdll = SimpleNamespace(NtQuerySystemInformation=_fake_query)
+    monkeypatch.setattr(process_snapshot_module.sys, "platform", "win32")
+    monkeypatch.setattr(
+        process_snapshot_module.sys,
+        "getwindowsversion",
+        lambda: SimpleNamespace(major=10, minor=0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        process_snapshot_module.ctypes,
+        "WinDLL",
+        lambda _name: fake_ntdll,
+        raising=False,
+    )
+
+    assert process_snapshot_module.query_windows_process_records() is None
+
+
+@_WINDOWS_X64_ONLY
+def test_collect_prefers_windows_native_path_on_win32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native_entry = ProcessSnapshotEntry(
+        pid=42,
+        name="native.exe",
+        username="DOMAIN\\worker",
+        status="running",
+        cpu_percent=0.0,
+        memory_percent=1.0,
+        virtual_memory_bytes=2,
+    )
+
+    class _WindowsService(_FixedLimitsService):
+        def _collect_from_windows(self, sampled_at: float, cpu_count: int, total_memory: int):
+            return [native_entry]
+
+        def _collect_from_proc(self, sampled_at: float, cpu_count: int, total_memory: int):
+            raise AssertionError("Windows 快路径可用时不应再扫描 /proc")
+
+    monkeypatch.setattr(process_snapshot_module.sys, "platform", "win32")
+    service = _WindowsService(proc_root="/definitely-missing-proc")
+
+    entries = service.get_snapshot(max_age_seconds=0.0)
+
+    assert entries == (native_entry,)
 
 
 class _FakeSnapshotService:

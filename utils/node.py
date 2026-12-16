@@ -40,8 +40,9 @@ async def get_disk_list():
         total = 0
         used = 0
         try:
-            total = psutil.disk_usage(item.mountpoint).total
-            used = psutil.disk_usage(item.mountpoint).used
+            usage = psutil.disk_usage(item.mountpoint)
+            total = usage.total
+            used = usage.used
         except Exception:
             pass
         disk_list.append({
@@ -78,44 +79,64 @@ async def update_node_info(ws):
         logger.error(f"节点信息更新上传失败！{e}")
 
 
-@logger.catch
-async def get_disk_io_counters(time: int = 1):
-    """获取磁盘io计数器/秒"""
-    io_counters_start = psutil.disk_io_counters()
-    try:
-        await asyncio.sleep(time)
-    except asyncio.CancelledError:
-        pass
-    io_counters_end = psutil.disk_io_counters()
-    read_bytes = io_counters_end.read_bytes - io_counters_start.read_bytes
-    write_bytes = io_counters_end.write_bytes - io_counters_start.write_bytes
-    return {"read_bytes": read_bytes, "write_bytes": write_bytes}
+def _io_rate_per_second(delta: float, elapsed: float) -> int:
+    """把采样窗口内的计数增量换算为每秒速率（负值按计数器回绕归零）。"""
+    if elapsed <= 0:
+        return 0
+    return max(0, int(round(delta / elapsed)))
 
 
 @logger.catch
-async def get_network_io_counters(time: int = 1):
-    """获取网络io计数器/秒"""
-    network_counters_start = psutil.net_io_counters(pernic=True)
-    all_network_counters_start = psutil.net_io_counters()
+async def get_disk_io_counters(sample_seconds: float = 1) -> dict[str, int]:
+    """采样磁盘 IO 速率（bytes/s）。"""
+    start_counters = psutil.disk_io_counters()
+    started_at = time.monotonic()
     try:
-        await asyncio.sleep(time)
+        await asyncio.sleep(sample_seconds)
     except asyncio.CancelledError:
         pass
-    network_counters_end = psutil.net_io_counters(pernic=True)
-    all_network_counters_end = psutil.net_io_counters()
-    temp = {
-        "_all": {
-            "bytes_sent": all_network_counters_end.bytes_sent - all_network_counters_start.bytes_sent,
-            "bytes_recv": all_network_counters_end.bytes_recv - all_network_counters_start.bytes_recv,
-        }
+    end_counters = psutil.disk_io_counters()
+    if start_counters is None or end_counters is None:
+        return {"read_bytes": 0, "write_bytes": 0}
+    elapsed = max(time.monotonic() - started_at, 0.001)
+    return {
+        "read_bytes": _io_rate_per_second(end_counters.read_bytes - start_counters.read_bytes, elapsed),
+        "write_bytes": _io_rate_per_second(end_counters.write_bytes - start_counters.write_bytes, elapsed),
     }
+
+
+@logger.catch
+async def get_network_io_counters(sample_seconds: float = 1) -> dict[str, dict[str, int]]:
+    """采样网络 IO 速率（bytes/s，按网卡）。"""
+    network_counters_start = psutil.net_io_counters(pernic=True) or {}
+    all_network_counters_start = psutil.net_io_counters()
+    started_at = time.monotonic()
+    try:
+        await asyncio.sleep(sample_seconds)
+    except asyncio.CancelledError:
+        pass
+    network_counters_end = psutil.net_io_counters(pernic=True) or {}
+    all_network_counters_end = psutil.net_io_counters()
+    elapsed = max(time.monotonic() - started_at, 0.001)
+    temp: dict[str, dict[str, int]] = {}
+    if all_network_counters_start is not None and all_network_counters_end is not None:
+        temp["_all"] = {
+            "bytes_sent": _io_rate_per_second(
+                all_network_counters_end.bytes_sent - all_network_counters_start.bytes_sent,
+                elapsed,
+            ),
+            "bytes_recv": _io_rate_per_second(
+                all_network_counters_end.bytes_recv - all_network_counters_start.bytes_recv,
+                elapsed,
+            ),
+        }
     for key, start_counter in network_counters_start.items():
         end_counter = network_counters_end.get(key)
         if end_counter is None:
             continue
         temp[key] = {
-            "bytes_sent": end_counter.bytes_sent - start_counter.bytes_sent,
-            "bytes_recv": end_counter.bytes_recv - start_counter.bytes_recv,
+            "bytes_sent": _io_rate_per_second(end_counter.bytes_sent - start_counter.bytes_sent, elapsed),
+            "bytes_recv": _io_rate_per_second(end_counter.bytes_recv - start_counter.bytes_recv, elapsed),
         }
     return temp
 
@@ -640,14 +661,18 @@ def _collect_apple_accelerators() -> list[dict]:
         return []
 
     devices = _apple_accelerator_devices()
-    gpu_usage = _parse_apple_active_residency(
-        _run_command(["powermetrics", "--samplers", "gpu_power", "-n", "1", "-i", "1000"], timeout=5) or "",
-        "gpu",
-    )
-    ane_usage = _parse_apple_active_residency(
-        _run_command(["powermetrics", "--samplers", "ane_power", "-n", "1", "-i", "1000"], timeout=5) or "",
-        "ane",
-    )
+    gpu_usage = None
+    ane_usage = None
+    # powermetrics 只允许 root 调用；非 root 节点直接跳过两个必然失败的子进程。
+    if os.geteuid() == 0:
+        gpu_usage = _parse_apple_active_residency(
+            _run_command(["powermetrics", "--samplers", "gpu_power", "-n", "1", "-i", "1000"], timeout=5) or "",
+            "gpu",
+        )
+        ane_usage = _parse_apple_active_residency(
+            _run_command(["powermetrics", "--samplers", "ane_power", "-n", "1", "-i", "1000"], timeout=5) or "",
+            "ane",
+        )
 
     accelerators = []
     if not devices:

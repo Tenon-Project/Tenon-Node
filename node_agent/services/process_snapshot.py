@@ -1,9 +1,12 @@
 """进程快照采集服务。
 
-Linux 下直接读取 ``/proc/<pid>/stat``（单次读取即可拿到进程名、状态、
-CPU 时间、启动时刻、RSS 与虚拟内存），进程属主通过 ``os.stat`` 获取，
-避免 psutil 为每个进程额外读取 ``/proc/<pid>/status`` 与
-``/proc/<pid>/statm`` 的多轮系统调用；非 Linux 平台回退到 psutil 单遍采集。
+各平台优先使用本地原生批量接口，避免逐进程多次系统调用：
+
+- Linux：单遍读取 ``/proc/<pid>/stat``，进程属主通过 ``os.stat`` 获取，
+  避免 psutil 额外读取 ``/proc/<pid>/status`` 与 ``/proc/<pid>/statm``；
+- Windows（64 位）：一次 ``NtQuerySystemInformation(SystemProcessInformation)``
+  调用取回全部进程的名称、创建时间、CPU 时间与内存，用户名按需查询并缓存；
+- 其它平台或原生接口不可用时回退到 psutil 单遍采集（不丢弃权限受限进程）。
 
 同一进程内的多次请求通过 TTL 缓存与单飞锁合并：多个面板订阅者同时拉取时
 只触发一次全量扫描，扫描进行中到达的请求在锁上等待并复用扫描结果。
@@ -12,6 +15,7 @@ CPU 使用率由相邻两次采集的进程 CPU 时间差计算，因此缓存�
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import threading
@@ -49,6 +53,18 @@ _SYSTEM_LIMITS_TTL_SECONDS = 60.0
 # 采集持续失败时最多回退展示多旧的快照；超过该年龄必须向上报错。
 _STALE_CACHE_MAX_AGE_SECONDS = 30.0
 _USERNAME_CACHE_LIMIT = 4096
+
+# Windows 原生进程枚举常量与大小上限。
+_WINDOWS_SYSTEM_PROCESS_INFORMATION_CLASS = 5
+_WINDOWS_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+_WINDOWS_STATUS_BUFFER_TOO_SMALL = 0xC0000023
+_WINDOWS_STATUS_BUFFER_OVERFLOW = 0x80000005
+_WINDOWS_INITIAL_BUFFER_BYTES = 256 * 1024
+_WINDOWS_MAX_BUFFER_BYTES = 64 * 1024 * 1024
+_WINDOWS_MAX_IMAGE_NAME_BYTES = 32 * 1024
+_WINDOWS_MAX_PROCESS_ENTRIES = 100_000
+_WINDOWS_FILETIME_TICKS_PER_SECOND = 10_000_000.0
+_WINDOWS_SYSTEM_PID = 4
 
 # /proc/<pid>/stat 状态字符到 psutil 状态名的映射，与前端口径保持一致。
 _PROCESS_STATE_NAMES = {
@@ -114,6 +130,199 @@ def _clean_text(value: object) -> str:
     return str(value).encode("utf-8", "replace").decode("utf-8")
 
 
+@dataclass(frozen=True)
+class WindowsProcessRecord:
+    """单条原生 Windows 进程记录。"""
+
+    pid: int
+    name: str
+    create_time_ticks: int
+    user_time_seconds: float
+    kernel_time_seconds: float
+    working_set_bytes: int
+    pagefile_bytes: int
+
+
+class _WindowsUnicodeString(ctypes.Structure):
+    """``UNICODE_STRING``：长度单位字节，Buffer 指向缓冲区内部字符串。"""
+
+    _fields_ = [
+        ("length", ctypes.c_uint16),
+        ("maximum_length", ctypes.c_uint16),
+        ("buffer", ctypes.c_void_p),
+    ]
+
+
+class _WindowsSystemProcessInformation(ctypes.Structure):
+    """``SYSTEM_PROCESS_INFORMATION``（Windows 7+ 布局，按指针宽度自适应）。"""
+
+    _fields_ = [
+        ("next_entry_offset", ctypes.c_uint32),
+        ("number_of_threads", ctypes.c_uint32),
+        ("working_set_private_size", ctypes.c_int64),
+        ("hard_fault_count", ctypes.c_uint32),
+        ("number_of_threads_high_watermark", ctypes.c_uint32),
+        ("cycle_time", ctypes.c_uint64),
+        ("create_time", ctypes.c_int64),
+        ("user_time", ctypes.c_int64),
+        ("kernel_time", ctypes.c_int64),
+        ("image_name", _WindowsUnicodeString),
+        ("base_priority", ctypes.c_int32),
+        ("unique_process_id", ctypes.c_size_t),
+        ("inherited_from_unique_process_id", ctypes.c_size_t),
+        ("handle_count", ctypes.c_uint32),
+        ("session_id", ctypes.c_uint32),
+        ("unique_process_key", ctypes.c_size_t),
+        ("peak_virtual_size", ctypes.c_size_t),
+        ("virtual_size", ctypes.c_size_t),
+        ("page_fault_count", ctypes.c_uint32),
+        ("peak_working_set_size", ctypes.c_size_t),
+        ("working_set_size", ctypes.c_size_t),
+        ("quota_peak_paged_pool_usage", ctypes.c_size_t),
+        ("quota_paged_pool_usage", ctypes.c_size_t),
+        ("quota_peak_non_paged_pool_usage", ctypes.c_size_t),
+        ("quota_non_paged_pool_usage", ctypes.c_size_t),
+        ("pagefile_usage", ctypes.c_size_t),
+        ("peak_pagefile_usage", ctypes.c_size_t),
+        ("private_page_count", ctypes.c_size_t),
+        ("read_operation_count", ctypes.c_int64),
+        ("write_operation_count", ctypes.c_int64),
+        ("other_operation_count", ctypes.c_int64),
+        ("read_transfer_count", ctypes.c_int64),
+        ("write_transfer_count", ctypes.c_int64),
+        ("other_transfer_count", ctypes.c_int64),
+    ]
+
+
+def _windows_image_name(image_name: _WindowsUnicodeString, base: int, end: int) -> str:
+    """读取并校验缓冲区内的进程映像路径，越界时返回空串。"""
+    length = int(image_name.length)
+    if length <= 0 or length > _WINDOWS_MAX_IMAGE_NAME_BYTES or length % 2 != 0:
+        return ""
+    address = image_name.buffer
+    if not isinstance(address, int) or address < base or address + length > end:
+        return ""
+    raw = ctypes.string_at(address, length).decode("utf-16-le", errors="replace")
+    return _clean_text(raw.replace("/", "\\").rsplit("\\", 1)[-1])
+
+
+def parse_windows_process_buffer(
+    buffer: ctypes.Array,
+    length: int,
+) -> list[WindowsProcessRecord] | None:
+    """解析 ``NtQuerySystemInformation(SystemProcessInformation)`` 返回的变长缓冲区。
+
+    遇到字段越界、PID 非法或链表步进异常时返回 ``None``，由调用方回退到 psutil，
+    避免错误布局在未知 Windows 版本上产出脏数据。
+    """
+    header_size = ctypes.sizeof(_WindowsSystemProcessInformation)
+    if length < header_size or length > _WINDOWS_MAX_BUFFER_BYTES:
+        return None
+    base = ctypes.addressof(buffer)
+    end = base + length
+    records: list[WindowsProcessRecord] = []
+    offset = 0
+    decoded_names = 0
+    for _ in range(_WINDOWS_MAX_PROCESS_ENTRIES):
+        if offset + header_size > length:
+            return None
+        entry = ctypes.cast(base + offset, ctypes.POINTER(_WindowsSystemProcessInformation)).contents
+        pid = int(entry.unique_process_id)
+        create_time_ticks = int(entry.create_time)
+        if pid > 0xFFFFFFFF or create_time_ticks < 0:
+            return None
+        if pid > 0:
+            name = _windows_image_name(entry.image_name, base, end)
+            if name:
+                decoded_names += 1
+            elif pid == _WINDOWS_SYSTEM_PID:
+                name = "System"
+            records.append(
+                WindowsProcessRecord(
+                    pid=pid,
+                    name=name,
+                    create_time_ticks=create_time_ticks,
+                    user_time_seconds=int(entry.user_time) / _WINDOWS_FILETIME_TICKS_PER_SECOND,
+                    kernel_time_seconds=int(entry.kernel_time) / _WINDOWS_FILETIME_TICKS_PER_SECOND,
+                    working_set_bytes=int(entry.working_set_size),
+                    pagefile_bytes=int(entry.pagefile_usage),
+                )
+            )
+        next_offset = int(entry.next_entry_offset)
+        if next_offset == 0:
+            # 名称指针全部越界说明布局或缓冲区假设不成立，回退 psutil。
+            if not records or decoded_names == 0:
+                return None
+            return records
+        if next_offset < 16 or next_offset % 4 != 0:
+            return None
+        offset += next_offset
+    return None
+
+
+def query_windows_process_records() -> list[WindowsProcessRecord] | None:
+    """调用一次原生系统调用取回全部 Windows 进程；不可用或异常时返回 ``None``。"""
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    try:
+        windows_version = sys.getwindowsversion()
+        if (windows_version.major, windows_version.minor) < (6, 1):
+            return None
+        query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+    except (AttributeError, OSError):
+        return None
+    try:
+        query.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        query.restype = ctypes.c_int32
+    except (AttributeError, TypeError):
+        return None
+
+    size = _WINDOWS_INITIAL_BUFFER_BYTES
+    retry_statuses = frozenset({
+        _WINDOWS_STATUS_INFO_LENGTH_MISMATCH,
+        _WINDOWS_STATUS_BUFFER_TOO_SMALL,
+        _WINDOWS_STATUS_BUFFER_OVERFLOW,
+    })
+    while size <= _WINDOWS_MAX_BUFFER_BYTES:
+        buffer = ctypes.create_string_buffer(size)
+        returned = ctypes.c_uint32(0)
+        try:
+            status = int(
+                query(
+                    _WINDOWS_SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buffer,
+                    size,
+                    ctypes.byref(returned),
+                )
+            )
+        except OSError:
+            return None
+        if status == 0:
+            length = int(returned.value) if int(returned.value) > 0 else size
+            if length > size:
+                return None
+            return parse_windows_process_buffer(buffer, length)
+        if (status & 0xFFFFFFFF) in retry_statuses:
+            needed = int(returned.value)
+            size = max(size * 2, needed) if needed > 0 else size * 2
+            continue
+        return None
+    return None
+
+
+def _lookup_windows_username(pid: int) -> str:
+    """按需查询单个 Windows 进程的域账号名；权限受限时返回空串。"""
+    try:
+        return _clean_text(psutil.Process(pid).username())
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return ""
+
+
 def parse_proc_stat(data: bytes) -> ProcStatFields | None:
     """解析 ``/proc/<pid>/stat`` 原始内容；格式异常时返回 ``None``。
 
@@ -172,6 +381,7 @@ class ProcessSnapshotService:
         self._generation = 0
         self._cpu_marks: dict[int, _CpuMark] = {}
         self._usernames: dict[int, str] = {}
+        self._windows_usernames: dict[tuple[int, int], str] = {}
         self._cpu_count = 1
         self._total_memory = 1
         self._system_limits_at = float("-inf")
@@ -215,10 +425,14 @@ class ProcessSnapshotService:
             self._cached_at = float("-inf")
 
     def _collect(self) -> tuple[ProcessSnapshotEntry, ...]:
-        """执行一次全量采集，Linux 优先走 /proc 快路径。"""
+        """执行一次全量采集，优先使用平台原生批量接口。"""
         sampled_at = self._clock()
         cpu_count, total_memory = self._system_limits()
-        entries = self._collect_from_proc(sampled_at, cpu_count, total_memory)
+        entries: list[ProcessSnapshotEntry] | None = None
+        if sys.platform == "win32":
+            entries = self._collect_from_windows(sampled_at, cpu_count, total_memory)
+        if entries is None:
+            entries = self._collect_from_proc(sampled_at, cpu_count, total_memory)
         if entries is None:
             entries = self._collect_from_psutil(sampled_at, cpu_count, total_memory)
         entries.sort(key=lambda entry: entry.pid)
@@ -232,6 +446,56 @@ class ProcessSnapshotService:
             self._total_memory = psutil.virtual_memory().total or 1
             self._system_limits_at = now
         return self._cpu_count, self._total_memory
+
+    def _collect_from_windows(
+        self,
+        sampled_at: float,
+        cpu_count: int,
+        total_memory: int,
+    ) -> list[ProcessSnapshotEntry] | None:
+        """Windows 原生批量采集：一次 NtQuerySystemInformation 取回全量进程。
+
+        批量结构不包含进程挂起状态，状态统一记为 ``running``；挂起检测需要
+        逐进程调用 OpenProcess，不在原生快路径中引入。用户名按进程实例
+        （PID + 创建时间）缓存，仅新进程调用一次 psutil 查询。
+        """
+        records = query_windows_process_records()
+        if not records:
+            return None
+        entries: list[ProcessSnapshotEntry] = []
+        marks: dict[int, _CpuMark] = {}
+        usernames: dict[tuple[int, int], str] = {}
+        for record in records:
+            mark = _CpuMark(
+                identity=record.create_time_ticks,
+                cpu_seconds=record.user_time_seconds + record.kernel_time_seconds,
+                sampled_at=sampled_at,
+            )
+            marks[record.pid] = mark
+            cache_key = (record.pid, record.create_time_ticks)
+            username = self._windows_usernames.get(cache_key)
+            if username is None:
+                username = _lookup_windows_username(record.pid)
+            if len(usernames) >= _USERNAME_CACHE_LIMIT:
+                usernames.clear()
+            usernames[cache_key] = username
+            entries.append(
+                ProcessSnapshotEntry(
+                    pid=record.pid,
+                    name=record.name,
+                    username=username,
+                    status="running",
+                    cpu_percent=self._cpu_percent(record.pid, mark, cpu_count),
+                    memory_percent=round(
+                        (record.working_set_bytes / total_memory) * 100.0,
+                        1,
+                    ),
+                    virtual_memory_bytes=record.pagefile_bytes,
+                )
+            )
+        self._cpu_marks = marks
+        self._windows_usernames = usernames
+        return entries
 
     def _collect_from_proc(
         self,

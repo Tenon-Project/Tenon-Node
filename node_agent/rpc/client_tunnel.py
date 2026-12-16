@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -518,6 +519,43 @@ async def open_reverse_downlink(
     return transport, closed_event, (reader, writer)
 
 
+_INVENTORY_MIG_TTL_SECONDS = 300.0
+_inventory_mig_cache: tuple[str, float, dict[str, Any]] | None = None
+_INVENTORY_PROFILE_TTL_SECONDS = 300.0
+_inventory_profile_cache: tuple[float, dict[str, Any]] | None = None
+
+
+def _cached_system_profile_data() -> dict[str, Any]:
+    """系统画像 5 分钟内复用：检测过程会拉起 sw_vers/包管理器探测子进程。"""
+    global _inventory_profile_cache
+    now = time.monotonic()
+    cached = _inventory_profile_cache
+    if cached is not None and now - cached[0] <= _INVENTORY_PROFILE_TTL_SECONDS:
+        return cached[1]
+    profile_data = detect_system_profile().to_data()
+    _inventory_profile_cache = (now, profile_data)
+    return profile_data
+
+
+def _cached_static_mig_inventory(node_uuid: str) -> dict[str, Any]:
+    """静态 GPU/MIG 拓扑 5 分钟内复用。
+
+    NVML 初始化与 nvidia-smi 子进程成本较高，而拓扑只在 GPU 插拔、MIG 重配
+    或驱动重启后变化；清单循环仍每 60 秒比对主机与磁盘信息，不受影响。
+    """
+    global _inventory_mig_cache
+    now = time.monotonic()
+    cached = _inventory_mig_cache
+    if cached is not None and cached[0] == node_uuid and now - cached[1] <= _INVENTORY_MIG_TTL_SECONDS:
+        return cached[2]
+    payload = collect_static_mig_inventory(node_uuid)
+    normalized: dict[str, Any] = payload if isinstance(payload, dict) else {"node_uuid": node_uuid}
+    # 空结果可能是驱动/工具暂不可用；不缓存，下一轮清单采集继续重试。
+    if normalized.get("gpus"):
+        _inventory_mig_cache = (node_uuid, now, normalized)
+    return normalized
+
+
 def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInventoryRequest:
     info = platform.uname()
     disks_pb = []
@@ -537,7 +575,7 @@ def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInvento
         except OSError:
             continue
 
-    profile_data = detect_system_profile().to_data()
+    profile_data = _cached_system_profile_data()
     sys_profile = common_pb2.SystemProfile(
         os_family=str(profile_data.get("os_family") or ""),
         product_name=str(profile_data.get("product_name") or ""),
@@ -574,13 +612,91 @@ def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInvento
         disks=disks_pb,
         system_profile=sys_profile,
     )
-    mig_raw = collect_static_mig_inventory(node_uuid)
-    mig_pb = build_mig_inventory_pb(mig_raw if isinstance(mig_raw, dict) else {"node_uuid": node_uuid})
+    mig_raw = _cached_static_mig_inventory(node_uuid)
+    mig_pb = build_mig_inventory_pb(mig_raw)
     return lifecycle_pb2.ReportInventoryRequest(
         node_uuid=node_uuid,
         refresh_info=refresh_info,
         mig_inventory=mig_pb,
     )
+
+
+_TELEMETRY_IO_SAMPLE_SECONDS = 0.2
+_TELEMETRY_DISK_TIMEOUT_SECONDS = 0.5
+# 挂载点容量采集可能被网络文件系统阻塞：固定单线程执行，超时复用上一份结果，
+# 且未完成的采集复用一个 future，既不阻塞事件循环也不堆积阻塞线程。
+_TELEMETRY_DISK_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telemetry-disk")
+_TELEMETRY_DISK_FUTURE: tuple[asyncio.AbstractEventLoop, asyncio.Future[list[common_pb2.DiskPartition]]] | None = None
+_TELEMETRY_LAST_DISK_PARTITIONS: tuple[common_pb2.DiskPartition, ...] = ()
+
+
+def _collect_disk_partitions_sync() -> list[common_pb2.DiskPartition]:
+    """采集本机挂载点与容量（阻塞 IO，在专用线程执行）。"""
+    disks_pb: list[common_pb2.DiskPartition] = []
+    try:
+        partitions = psutil.disk_partitions()
+    except (OSError, psutil.Error):
+        return disks_pb
+    for partition in partitions:
+        try:
+            usage = psutil.disk_usage(partition.mountpoint)
+            disks_pb.append(
+                common_pb2.DiskPartition(
+                    device=str(partition.device),
+                    mount_point=str(partition.mountpoint),
+                    fs_type=str(partition.fstype),
+                    total=int(usage.total),
+                    used=int(usage.used),
+                    free=int(usage.free),
+                )
+            )
+        except (OSError, psutil.Error):
+            continue
+    return disks_pb
+
+
+def _log_disk_snapshot_failure(future: asyncio.Future[list[common_pb2.DiskPartition]]) -> None:
+    """消费后台线程异常，避免未获取异常日志污染事件循环。"""
+    if future.cancelled():
+        return
+    exc = future.exception()
+    if exc is not None:
+        logger.debug(f"采集挂载点容量失败: {exc}")
+
+
+def _get_disk_snapshot_future(
+    loop: asyncio.AbstractEventLoop,
+) -> asyncio.Future[list[common_pb2.DiskPartition]]:
+    global _TELEMETRY_DISK_FUTURE
+    current = _TELEMETRY_DISK_FUTURE
+    if current is not None and current[0] is loop:
+        return current[1]
+    future = loop.run_in_executor(_TELEMETRY_DISK_EXECUTOR, _collect_disk_partitions_sync)
+    future.add_done_callback(_log_disk_snapshot_failure)
+    _TELEMETRY_DISK_FUTURE = (loop, future)
+    return future
+
+
+async def _collect_disk_partitions_proto() -> list[common_pb2.DiskPartition]:
+    """异步采集挂载点容量；阻塞超过阈值或失败时返回最近一次成功结果。"""
+    global _TELEMETRY_DISK_FUTURE, _TELEMETRY_LAST_DISK_PARTITIONS
+    loop = asyncio.get_running_loop()
+    future = _get_disk_snapshot_future(loop)
+    try:
+        disks_pb = await asyncio.wait_for(
+            asyncio.shield(future),
+            timeout=_TELEMETRY_DISK_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.debug("采集挂载点容量超时，复用上次结果")
+        return list(_TELEMETRY_LAST_DISK_PARTITIONS)
+    except Exception as exc:
+        logger.debug(f"采集挂载点容量失败，复用上次结果: {exc}")
+        _TELEMETRY_DISK_FUTURE = None
+        return list(_TELEMETRY_LAST_DISK_PARTITIONS)
+    _TELEMETRY_DISK_FUTURE = None
+    _TELEMETRY_LAST_DISK_PARTITIONS = tuple(disks_pb)
+    return disks_pb
 
 
 async def _collect_telemetry_batch_proto(
@@ -594,26 +710,12 @@ async def _collect_telemetry_batch_proto(
     per_core = [float(v) for v in (psutil.cpu_percent(interval=None, percpu=True) or ())]
     mem = psutil.virtual_memory()
     swap = psutil.swap_memory()
-    disk_io = await get_disk_io_counters(0.2)
-    net_io = await get_network_io_counters(0.2)
-    accelerators_raw = await get_accelerator_usage()
-
-    disks_pb: list[common_pb2.DiskPartition] = []
-    for p in psutil.disk_partitions():
-        try:
-            u = psutil.disk_usage(p.mountpoint)
-            disks_pb.append(
-                common_pb2.DiskPartition(
-                    device=str(p.device),
-                    mount_point=str(p.mountpoint),
-                    fs_type=str(p.fstype),
-                    total=int(u.total),
-                    used=int(u.used),
-                    free=int(u.free),
-                )
-            )
-        except OSError:
-            continue
+    disk_io, net_io, accelerators_raw, disks_pb = await asyncio.gather(
+        get_disk_io_counters(_TELEMETRY_IO_SAMPLE_SECONDS),
+        get_network_io_counters(_TELEMETRY_IO_SAMPLE_SECONDS),
+        get_accelerator_usage(),
+        _collect_disk_partitions_proto(),
+    )
 
     usage_sample = telemetry_pb2.NodeUsageSample(
         ts_ms=now_ms,
@@ -622,8 +724,8 @@ async def _collect_telemetry_batch_proto(
         memory_used=int(mem.used),
         swap_total=int(swap.total),
         swap_used=int(swap.used),
-        disk_io_read=int((disk_io or {}).get("read") or 0),
-        disk_io_write=int((disk_io or {}).get("write") or 0),
+        disk_io_read=int((disk_io or {}).get("read_bytes") or 0),
+        disk_io_write=int((disk_io or {}).get("write_bytes") or 0),
         loadavg_1m=float(loadavg[0]),
         loadavg_5m=float(loadavg[1]),
         loadavg_15m=float(loadavg[2]),
@@ -637,8 +739,8 @@ async def _collect_telemetry_batch_proto(
         telemetry_pb2.NetworkSample(
             ts_ms=now_ms,
             port_name=str(port),
-            bytes_sent=int(stats.get("sent") or 0),
-            bytes_recv=int(stats.get("recv") or 0),
+            bytes_sent=int(stats.get("bytes_sent") or 0),
+            bytes_recv=int(stats.get("bytes_recv") or 0),
         )
         for port, stats in (net_io or {}).items()
         if isinstance(stats, dict)
@@ -936,7 +1038,14 @@ class NodeGrpcTunnelClient:
             if bool((runtime_cfg.get("safe") or {}).get("load_plugins", False)):
                 from utils.plugin_manager import node_plugin_manager
 
-                node_plugin_manager.load_all_plugins(ctx.outbound, self._runtime_config)
+                # 插件加载含 worker 子进程启动与同步握手（每插件可达 ~15s），
+                # 在隧道握手期占满宿主事件循环会延迟心跳/遥测任务建立，
+                # 重连密集时表现为心跳停滞。在线程内执行。
+                await asyncio.to_thread(
+                    node_plugin_manager.load_all_plugins,
+                    ctx.outbound,
+                    self._runtime_config,
+                )
 
             # keepalive（reader/writer）必须活到连接结束，否则 StreamWriter.__del__
             # 会在函数返回时立即关闭已交给 grpclib 服务端的反向连接。

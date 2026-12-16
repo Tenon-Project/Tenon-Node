@@ -131,6 +131,10 @@ class PerProcessGpuService:
         self._nvml_init_error = ""
         self._time = time_func or time.time
         self._lock = asyncio.Lock()
+        # (pid, start_ns, env_var) → (container_id, job_id_hint)。两者在进程
+        # 生命周期内不变；GPU 进程每 5 秒采样一次，不缓存会反复读取
+        # /proc/<pid>/cgroup 与最多 64 KiB 的 environ。
+        self._process_meta: dict[tuple[int, int, str], tuple[str, str]] = {}
 
     async def enable(
         self,
@@ -276,6 +280,7 @@ class PerProcessGpuService:
         now = self._time()
         ts_ns = int(now * 1_000_000_000)
         new_samples: list[dict] = []
+        next_meta: dict[tuple[int, int, str], tuple[str, str]] = {}
         dropped_proc_count = 0
         for index in range(device_count):
             try:
@@ -296,19 +301,28 @@ class PerProcessGpuService:
                 except (FileNotFoundError, ValueError, OSError, PermissionError):
                     dropped_proc_count += 1
                     continue
+                meta_key = (pid, start_ns, env_var)
+                cached_meta = self._process_meta.get(meta_key)
+                if cached_meta is None:
+                    container_id = _read_container_id(pid)
+                    job_id_hint = _read_job_id_hint(pid, env_var)
+                else:
+                    container_id, job_id_hint = cached_meta
+                next_meta[meta_key] = (container_id, job_id_hint)
                 util = util_map.get(pid) or {}
                 new_samples.append({
                     "ts": ts_ns,
                     "accelerator_id": accelerator_id,
                     "pid": pid,
-                    "container_id": _read_container_id(pid),
+                    "container_id": container_id,
                     "process_start_time_ns": start_ns,
                     "gpu_mem_used_bytes": int(entry.get("used_memory") or 0),
                     "sm_util_pct": float(util.get("sm", 0.0) or 0.0),
                     "enc_util_pct": float(util.get("enc", 0.0) or 0.0),
                     "dec_util_pct": float(util.get("dec", 0.0) or 0.0),
-                    "job_id_hint": _read_job_id_hint(pid, env_var),
+                    "job_id_hint": job_id_hint,
                 })
+        self._process_meta = next_meta
 
         if dropped_proc_count > 0:
             self._state.dropped_proc_visibility += dropped_proc_count

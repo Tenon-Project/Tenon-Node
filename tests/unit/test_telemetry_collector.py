@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -29,8 +30,8 @@ def _fake_psutil() -> SimpleNamespace:
 
 
 def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
-    disk_io = AsyncMock(return_value={"read": 11, "write": 22})
-    net_io = AsyncMock(return_value={"eth0": {"sent": 33, "recv": 44}})
+    disk_io = AsyncMock(return_value={"read_bytes": 11, "write_bytes": 22})
+    net_io = AsyncMock(return_value={"eth0": {"bytes_sent": 33, "bytes_recv": 44}})
     from utils import node
 
     csv = "\n".join(
@@ -94,8 +95,13 @@ def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
     assert len(batch.node_usages) == 1
     assert batch.node_usages[0].disk_io_read == 11
     assert batch.node_usages[0].disk_io_write == 22
+    assert batch.node_usages[0].disk_partitions[0].device == "/dev/sda1"
+    assert batch.node_usages[0].disk_partitions[0].mount_point == "/"
+    assert batch.node_usages[0].disk_partitions[0].total == 1000
     assert [core.core_index for core in batch.cpu_cores] == [0, 1]
     assert batch.networks[0].port_name == "eth0"
+    assert batch.networks[0].bytes_sent == 33
+    assert batch.networks[0].bytes_recv == 44
     assert batch.accelerators[0].accelerator_id == "GPU-0"
     assert batch.accelerators[0].memory_total == 8192
     assert len(batch.accelerators) == 6
@@ -111,3 +117,85 @@ def test_collect_telemetry_batch_awaits_io_and_maps_process_samples() -> None:
     assert process.pid == 4242
     assert process.gpu_mem_used_bytes == 256
     assert process.job_id_hint == "job-1"
+
+
+def test_io_rate_per_second_converts_delta_and_ignores_counter_reset() -> None:
+    from utils import node as node_utils
+
+    assert node_utils._io_rate_per_second(100, 0.2) == 500
+    assert node_utils._io_rate_per_second(-100, 1.0) == 0
+    assert node_utils._io_rate_per_second(100, 0.0) == 0
+
+
+def test_apple_accelerator_skips_powermetrics_when_not_root(monkeypatch) -> None:
+    from utils import node as node_utils
+
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr(node_utils, "platform", SimpleNamespace(system=lambda: "Darwin"))
+    monkeypatch.setattr(node_utils, "os", SimpleNamespace(geteuid=lambda: 1000))
+    monkeypatch.setattr(node_utils, "_apple_accelerator_devices", lambda: [{"index": 0, "name": "Apple M2"}])
+    monkeypatch.setattr(
+        node_utils,
+        "_run_command",
+        lambda command, timeout=3: calls.append(command) or None,
+    )
+
+    accelerators = node_utils._collect_apple_accelerators()
+
+    assert calls == []
+    assert accelerators
+    assert accelerators[0]["name"] == "Apple M2"
+    assert "usage" not in accelerators[0]
+
+
+def test_disk_partition_collection_timeout_reuses_last_result(monkeypatch) -> None:
+    release = threading.Event()
+    started = threading.Event()
+    calls: list[int] = []
+
+    def _slow_collect() -> list:
+        calls.append(1)
+        started.set()
+        release.wait(2)
+        return [
+            client_tunnel.common_pb2.DiskPartition(
+                device="/dev/new",
+                mount_point="/new",
+                fs_type="ext4",
+                total=100,
+                used=50,
+                free=50,
+            )
+        ]
+
+    old_partition = client_tunnel.common_pb2.DiskPartition(
+        device="/dev/old",
+        mount_point="/old",
+        fs_type="ext4",
+        total=10,
+        used=1,
+        free=9,
+    )
+    monkeypatch.setattr(client_tunnel, "_collect_disk_partitions_sync", _slow_collect)
+    monkeypatch.setattr(client_tunnel, "_TELEMETRY_DISK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(client_tunnel, "_TELEMETRY_DISK_FUTURE", None)
+    monkeypatch.setattr(client_tunnel, "_TELEMETRY_LAST_DISK_PARTITIONS", (old_partition,))
+
+    async def run():
+        first_task = asyncio.create_task(client_tunnel._collect_disk_partitions_proto())
+        await asyncio.to_thread(started.wait, 1)
+        first = await first_task
+        release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            second = await client_tunnel._collect_disk_partitions_proto()
+            if second and second[0].device == "/dev/new":
+                return first, second
+        raise AssertionError("挂载点采集超时后未在后续周期取到新结果")
+
+    first, second = asyncio.run(run())
+
+    assert first[0].device == "/dev/old"
+    assert second[0].device == "/dev/new"
+    assert calls == [1]
