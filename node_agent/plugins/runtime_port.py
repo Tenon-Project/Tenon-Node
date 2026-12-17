@@ -104,6 +104,10 @@ _DEFAULT_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_TEXT_BYTES = 1024 * 1024
 _ALLOWED_TEXT_MODES = frozenset({0o600, 0o640, 0o644})
 _OUTPUT_CHUNK_BYTES = 8 * 1024
+# run_process 失败时随返回值回传的 stderr 尾部长度（解码后字符数）：
+# 全文已经 output 动作旁路回传，这里只保留尾部摘要供错误串直接携带，
+# 让上层失败原因可定位（如 pip 缺包行）而非只有退出码。
+_PROCESS_STDERR_TAIL_BYTES = 4096
 _ALLOWED_SIGNALS = frozenset({"TERM", "KILL", "PAUSE", "RESUME"})
 _TERMINATE_GRACE_SECONDS = 2
 # 进程资源采样的最小间隔：宿主每次 probe 都会读取一次 /proc，过密的探测
@@ -934,8 +938,9 @@ class NodePluginRuntimePort:
         # 下载跨越多个 await，瞬时检查不足以保证"切根不在下载中途开始"。
         # 用租约覆盖整个下载 + 原子替换：切根必须等下载结束（或在排空超时
         # 后整次放弃），不会出现"复制时下载还在写"的中间态。
+        # 租约获取的有限时等待在线程内执行，避免阻塞宿主事件循环。
         lease = self._write_lease()
-        lease.acquire()
+        await asyncio.to_thread(lease.acquire)
         self._holding_lease = True
         try:
             self._write_notified()
@@ -1030,8 +1035,9 @@ class NodePluginRuntimePort:
         if base not in target.parents:
             raise SecurityError("工作负载输入目录越界")
         # 批量下载同样跨越多个 await：租约覆盖整批，切根等待它完成。
+        # 租约获取的有限时等待在线程内执行，避免阻塞宿主事件循环。
         lease = self._write_lease()
-        lease.acquire()
+        await asyncio.to_thread(lease.acquire)
         self._holding_lease = True
         try:
             self._write_notified()
@@ -1311,8 +1317,10 @@ class NodePluginRuntimePort:
         # 启动新进程会写入工作目录（日志、产物、venv 等），切根期间启动
         # 会把数据写进即将被替换的根。这里**不是**瞬时检查：整个进程
         # 生命周期内持有共享租约，切根必须等它结束（或有界超时后放弃）。
+        # 租约获取可能有限时自旋等待（排它锁被持时 ≤5s），在线程内执行，
+        # 避免阻塞宿主事件循环（与 start_process 同口径）。
         process_lease = self._write_lease()
-        process_lease.acquire()
+        await asyncio.to_thread(process_lease.acquire)
         self._holding_lease = True
         try:
             return await self._run_process_locked(
@@ -1370,6 +1378,9 @@ class NodePluginRuntimePort:
             "pid": process.pid,
             "exit_code": process.returncode,
             "timed_out": timed_out,
+            # 失败诊断明细：stderr 解码后的尾部。调用方在失败时拼入错误串，
+            # 避免上层只看到退出码（stderr 全文另经 output 动作旁路回传）。
+            "stderr_tail": stderr.decode("utf-8", errors="replace")[-_PROCESS_STDERR_TAIL_BYTES :],
         }
 
     async def start_process(

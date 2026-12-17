@@ -138,17 +138,25 @@ class NodePluginBundleInstaller:
                 manager.load_plugin(payload.plugin_id, websocket, config_getter)
                 if manager.get_plugin(payload.plugin_id) is None:
                     raise RuntimeError(f"节点插件 {payload.plugin_id} 加载失败")
-            except Exception:
-                self._restore_previous_runtime(
-                    manager=manager,
-                    plugin_id=payload.plugin_id,
-                    target=target,
-                    backup=backup,
-                    websocket=websocket,
-                    config_getter=config_getter,
-                    had_previous=had_previous,
-                    backup_ready=backup_ready,
-                )
+            except Exception as original:
+                # 恢复失败必须保留原始根因：直接 raise 恢复异常会把
+                # 「安装失败的真实原因」从错误串里顶掉（掩盖性报错）。
+                try:
+                    self._restore_previous_runtime(
+                        manager=manager,
+                        plugin_id=payload.plugin_id,
+                        target=target,
+                        backup=backup,
+                        websocket=websocket,
+                        config_getter=config_getter,
+                        had_previous=had_previous,
+                        backup_ready=backup_ready,
+                    )
+                except Exception as restore_error:
+                    raise RuntimeError(
+                        f"节点插件 {payload.plugin_id} 回滚恢复亦失败"
+                        f"（原始安装失败: {original}）"
+                    ) from original
                 raise
 
             if backup.exists():

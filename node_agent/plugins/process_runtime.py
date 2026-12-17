@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from node_agent.plugins.error_detail import PLUGIN_ERROR_DETAIL_LIMIT
 from node_agent.plugins.runtime_contracts import DeviceEnumerationResult
 from node_agent.plugins.runtime_port import NodePluginRuntimePort
 from node_agent.protocol.actions import get_all_actions
@@ -427,7 +428,7 @@ class PluginWorkerSupervisor:
             )
             self._write({"type": "host_response", "call_id": call_id, "ok": True, "result": result})
         except Exception as exc:
-            self._write_host_error(call_id, str(exc)[:2048])
+            self._write_host_error(call_id, str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT])
 
     async def _invoke_runtime(
         self,
@@ -453,9 +454,11 @@ class PluginWorkerSupervisor:
             case "write_text":
                 result = runtime.write_text(*args, **kwargs)
             case "remove":
-                result = runtime.remove(*args, **kwargs)
+                # 同步重 IO（rmtree 数万文件）：offload 到线程，避免长操作
+                # 占满宿主事件循环导致心跳/遥测停滞（路由 TTL 过期误判离线）。
+                result = await asyncio.to_thread(runtime.remove, *args, **kwargs)
             case "move":
-                result = runtime.move(*args, **kwargs)
+                result = await asyncio.to_thread(runtime.move, *args, **kwargs)
             case "download":
                 result = runtime.download(*args, **kwargs)
             case "download_files":
@@ -463,13 +466,14 @@ class PluginWorkerSupervisor:
             case "upload_files":
                 result = runtime.upload_files(*args, **kwargs)
             case "extract_tar":
-                result = runtime.extract_tar(*args, **kwargs)
+                # 同步重 IO（GB 级解包 + 全树哈希记账）：offload 到线程。
+                result = await asyncio.to_thread(runtime.extract_tar, *args, **kwargs)
             case "extract_zip":
-                result = runtime.extract_zip(*args, **kwargs)
+                result = await asyncio.to_thread(runtime.extract_zip, *args, **kwargs)
             case "find_directories_containing":
-                result = runtime.find_directories_containing(*args, **kwargs)
+                result = await asyncio.to_thread(runtime.find_directories_containing, *args, **kwargs)
             case "find_file_parent_directories":
-                result = runtime.find_file_parent_directories(*args, **kwargs)
+                result = await asyncio.to_thread(runtime.find_file_parent_directories, *args, **kwargs)
             case "host_executable":
                 result = runtime.host_executable(*args, **kwargs)
             case "run_process":
@@ -578,7 +582,7 @@ class PluginWorkerSupervisor:
             )
             self._write({"type": "host_response", "call_id": call_id, "ok": True, "result": result})
         except Exception as exc:
-            self._write_host_error(call_id, str(exc)[:2048])
+            self._write_host_error(call_id, str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT])
 
     def _run_on_host_loop(self, awaitable: object, timeout_seconds: float) -> object:
         """在节点主事件循环执行宿主能力，加载阶段则使用临时循环。"""
@@ -721,7 +725,7 @@ class PluginWorkerSupervisor:
             "type": "host_response",
             "call_id": call_id,
             "ok": False,
-            "error": str(error or "宿主能力调用失败")[:2048],
+            "error": str(error or "宿主能力调用失败")[:PLUGIN_ERROR_DETAIL_LIMIT],
         })
 
     def _read_stdout(self, process: subprocess.Popen[str]) -> None:

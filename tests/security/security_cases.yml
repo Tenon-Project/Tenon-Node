@@ -175,3 +175,24 @@ mappings:
       - node_agent/rpc/client_tunnel.py:NodeGrpcTunnelClient
     attack_types: [race_condition, availability]
     matrix_refs: [node_transport.multi_channel_reconnect]
+  # 插件动作超时与命名空间隔离、超时终止保留目录、有引用账号禁止清理
+  - test_id: tests.security.test_plugin_security.PluginActionTimeoutTest.test_action_timeout_exists
+    surfaces: [node, plugin]
+    entrypoints:
+      - utils/plugin_manager.py:NodePluginManager.ACTION_TIMEOUT
+    attack_types: [resource_exhaustion, validation]
+    matrix_refs: [node.plugin_action_timeout]
+  - test_id: tests.security.test_plugin_process_isolation
+    surfaces: [node, plugin, process, file]
+    entrypoints:
+      - node_agent/plugins/runtime_port.py
+      - node_agent/plugins/process_runtime.py
+    attack_types: [resource_exhaustion, privilege_escalation, validation]
+    matrix_refs: [node.plugin_action_timeout, node.workload_capacity]
+  - test_id: tests.unit.test_system_users_service
+    surfaces: [node, process, file]
+    entrypoints:
+      - node_agent/services/system_users/service.py
+      - node_agent/services/system_users/quota.py
+    attack_types: [resource_exhaustion, validation, race_condition]
+    matrix_refs: [node.workload_capacity, node.plugin_action_timeout]

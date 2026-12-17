@@ -14,6 +14,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from node_agent.plugins.error_detail import PLUGIN_ERROR_DETAIL_LIMIT
 from node_agent.plugins.runtime_contracts import DeviceEnumerationResult
 
 
@@ -827,12 +828,12 @@ def main(plugin_root_value: str, expected_plugin_id: str, policy_json: str) -> N
                     "type": "response",
                     "request_id": request_id,
                     "ok": False,
-                    "error": f"{type(exc).__name__}: {str(exc)[:2048]}",
+                    "error": f"{type(exc).__name__}: {str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT]}",
                 })
     except BaseException as exc:
         protocol.write({
             "type": "fatal",
-            "error": f"{type(exc).__name__}: {str(exc)[:2048]}",
+            "error": f"{type(exc).__name__}: {str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT]}",
         })
         raise SystemExit(70) from None
     finally:

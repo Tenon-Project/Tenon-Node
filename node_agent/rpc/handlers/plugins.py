@@ -8,6 +8,7 @@ from typing import Any
 
 from node_agent.gen.tenon_proto.tenon.node.v1 import plugin_pb2
 from node_agent.gen.tenon_proto.tenon.node.v1.plugin_grpc import PluginServiceStub
+from node_agent.plugins.error_detail import PLUGIN_ERROR_DETAIL_LIMIT
 from node_agent.protocol.parsers import parse_plugin_sync, parse_plugin_uninstall
 from node_agent.rpc.context import RequestCaptureBridge, get_rpc_context
 from node_agent.rpc.proto_helpers import json_fallback_from_obj, json_fallback_to_obj
@@ -109,7 +110,7 @@ async def sync_bundle(stream: Any) -> None:
                 sha256=req.sha256,
                 ok=False,
                 changed=False,
-                error=str(exc)[:1024],
+                error=str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT],
                 sync_request_id=req.sync_request_id,
             )
         )
@@ -156,7 +157,7 @@ async def uninstall_bundle(stream: Any) -> None:
             plugin_pb2.PluginUninstallBundleResponse(
                 plugin_id=req.plugin_id,
                 ok=False,
-                error=str(exc)[:1024],
+                error=str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT],
                 uninstall_request_id=req.uninstall_request_id,
             )
         )
@@ -227,7 +228,7 @@ async def invoke_plugin(stream: Any) -> None:
                 action=req.action,
                 request_id=req.request_id,
                 ok=False,
-                error=str(exc)[:1024],
+                error=str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT],
             )
         )
 
@@ -279,7 +280,7 @@ async def invoke_plugin_stream(stream: Any) -> None:
                     request_id=req_id,
                     frame_type="error",
                     end_of_stream=True,
-                    error=str(exc)[:1024],
+                    error=str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT],
                 )
             )
             break

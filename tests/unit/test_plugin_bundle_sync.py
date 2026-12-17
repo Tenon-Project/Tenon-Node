@@ -188,6 +188,58 @@ def test_sync_rolls_back_when_new_plugin_fails_to_load(tmp_path: Path) -> None:
         NodePluginManager.reset()
 
 
+def test_sync_rollback_failure_preserves_original_root_cause(tmp_path: Path) -> None:
+    """回滚恢复自身失败时，错误必须保留原始安装根因（不得掩盖）。"""
+    old_bundle = _bundle_bytes(version="1.0.0")
+    bad_bundle = _bundle_bytes(
+        version="2.0.0",
+        handler_source=(
+            "from utils.plugin_manager import NodePluginBase\n"
+            "class BrokenRuntime(NodePluginBase):\n"
+            "    def on_load(self):\n"
+            "        raise RuntimeError('broken runtime')\n"
+            "    async def handle_ping(self, payload: dict):\n"
+            "        return payload\n"
+        ),
+    )
+    manager = NodePluginManager()
+    manager._plugins_dir = str(tmp_path / "plugins")
+    current_bundle = old_bundle
+    installer = NodePluginBundleInstaller(
+        plugins_root=Path(manager._plugins_dir),
+        download_bundle=lambda url, limit: current_bundle,
+    )
+
+    def failing_restore(*args: object, **kwargs: object) -> None:
+        raise ValueError("旧版本恢复失败")
+
+    try:
+        asyncio.run(installer.install(
+            parse_plugin_sync(_payload(old_bundle)),
+            manager=manager,
+            websocket=_Websocket(),
+            config_getter=lambda: _CONFIG,
+        ))
+        current_bundle = bad_bundle
+        installer._restore_previous_runtime = failing_restore  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="回滚恢复亦失败") as exc_info:
+            asyncio.run(installer.install(
+                parse_plugin_sync(_payload(bad_bundle, version="2.0.0")),
+                manager=manager,
+                websocket=_Websocket(),
+                config_getter=lambda: _CONFIG,
+            ))
+
+        message = str(exc_info.value)
+        assert "broken runtime" in message, "原始安装根因丢失（掩盖性报错回归）"
+        assert exc_info.value.__cause__ is not None, "异常链缺失（from original）"
+        assert "broken runtime" in str(exc_info.value.__cause__)
+    finally:
+        manager.unload_plugin("sample-runtime")
+        NodePluginManager.reset()
+
+
 def test_sync_cross_device_backup_rolls_back_bad_upgrade(monkeypatch, tmp_path: Path) -> None:
     """OverlayFS 旧目录不能 rename 时，复制备份仍须支持完整回滚。"""
     old_bundle = _bundle_bytes(version="1.0.0")
