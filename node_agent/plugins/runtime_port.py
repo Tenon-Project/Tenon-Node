@@ -97,6 +97,12 @@ def _resolve_data_root(config_getter: Callable[[], dict[str, object]] | None) ->
         return default
     return path
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+# 制品下载的连接/读取停滞阈值（秒）。aiohttp 默认 total=300s 会把
+# GB 级制品在低速链路上的正常下载误判成失败并抛空消息 TimeoutError，
+# 上层只能看到「宿主能力调用失败」；这里取消总时长限制，仅保留建连与
+# 单次读取停滞探测。
+_DOWNLOAD_SOCK_CONNECT_SECONDS = 30
+_DOWNLOAD_SOCK_READ_SECONDS = 120
 # 默认下载上限与 Panel 侧制品契约对齐（plugin_sdk PLUGIN_TEMP_DOWNLOAD_MAX_BYTES
 # = 4 GiB）：低于制品上限会导致 Panel 合法签发的 2–4 GiB 大制品在 Node 侧
 # 被拒绝下载。
@@ -994,7 +1000,18 @@ class NodePluginRuntimePort:
                 runtime_config = {}
             ssl_context = build_artifact_ssl_context(runtime_config or {})
             connector = aiohttp.TCPConnector(ssl=ssl_context) if ssl_context is not None else None
-            session = aiohttp.ClientSession(connector=connector)
+            # 大制品（GB 级 wheelhouse）在低速链路上可能远超 aiohttp 默认
+            # total=300s；默认值会把「下载慢」误判成宿主能力失败（TimeoutError
+            # 的空消息经 _write_host_error 落成通用文案）。总量不设上限，仅
+            # 约束建连与单次读取停滞，避免真正的死连接永久挂住。
+            session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    sock_connect=_DOWNLOAD_SOCK_CONNECT_SECONDS,
+                    sock_read=_DOWNLOAD_SOCK_READ_SECONDS,
+                ),
+            )
         hasher = hashlib.sha256()
         total = 0
         try:

@@ -428,7 +428,12 @@ class PluginWorkerSupervisor:
             )
             self._write({"type": "host_response", "call_id": call_id, "ok": True, "result": result})
         except Exception as exc:
-            self._write_host_error(call_id, str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT])
+            # TimeoutError/CancelledError 等异常的 str 为空，直接写会把真实
+            # 失败类型降级成通用文案；无消息时至少回传异常类型名。
+            self._write_host_error(
+                call_id,
+                (str(exc) or type(exc).__name__)[:PLUGIN_ERROR_DETAIL_LIMIT],
+            )
 
     async def _invoke_runtime(
         self,
@@ -582,7 +587,12 @@ class PluginWorkerSupervisor:
             )
             self._write({"type": "host_response", "call_id": call_id, "ok": True, "result": result})
         except Exception as exc:
-            self._write_host_error(call_id, str(exc)[:PLUGIN_ERROR_DETAIL_LIMIT])
+            # TimeoutError/CancelledError 等异常的 str 为空，直接写会把真实
+            # 失败类型降级成通用文案；无消息时至少回传异常类型名。
+            self._write_host_error(
+                call_id,
+                (str(exc) or type(exc).__name__)[:PLUGIN_ERROR_DETAIL_LIMIT],
+            )
 
     def _run_on_host_loop(self, awaitable: object, timeout_seconds: float) -> object:
         """在节点主事件循环执行宿主能力，加载阶段则使用临时循环。"""
