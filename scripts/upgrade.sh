@@ -18,6 +18,10 @@ REQUIREMENTS_URL=""
 REQUIREMENTS_SHA256=""
 WHEELHOUSE_URL=""
 WHEELHOUSE_SHA256=""
+# pip 索引源：--pip-index-url 参数 > 环境变量 PIP_INDEX_URL > 内置默认（国内镜像），
+# 与 install.sh 保持一致；国内节点访问海外 PyPI 慢且易在下载中途断开
+PIP_INDEX_URL_DEFAULT="https://pypi.tuna.tsinghua.edu.cn/simple"
+PIP_INDEX_URL_ARG=""
 SERVICE_NAME="node-client"
 REQUEST_ID=""
 VERSION=""
@@ -27,6 +31,68 @@ BOOTSTRAP_TOKEN=""
 
 log() { printf '[upgrade] %s\n' "$*" >&2; }
 die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; _write_state "failed" "$*"; exit 1; }
+
+# ---- 网络重试参数（可用环境变量调整特殊网络环境，非法值回落默认） ----
+DOWNLOAD_MAX_ATTEMPTS="${TENON_DOWNLOAD_MAX_ATTEMPTS:-5}"
+DOWNLOAD_RETRY_BASE_SECONDS="${TENON_DOWNLOAD_RETRY_BASE_SECONDS:-2}"
+PIP_MAX_ATTEMPTS="${TENON_PIP_MAX_ATTEMPTS:-3}"
+PIP_RETRY_BASE_SECONDS="${TENON_PIP_RETRY_BASE_SECONDS:-5}"
+[[ "$DOWNLOAD_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || DOWNLOAD_MAX_ATTEMPTS=5
+[[ "$DOWNLOAD_RETRY_BASE_SECONDS" =~ ^[0-9]+$ ]] || DOWNLOAD_RETRY_BASE_SECONDS=2
+[[ "$PIP_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || PIP_MAX_ATTEMPTS=3
+[[ "$PIP_RETRY_BASE_SECONDS" =~ ^[0-9]+$ ]] || PIP_RETRY_BASE_SECONDS=5
+# 尝试次数最小为 1：0 语义是「零次尝试直接失败」（歧义），钳制回默认
+[[ "$DOWNLOAD_MAX_ATTEMPTS" -ge 1 ]] || DOWNLOAD_MAX_ATTEMPTS=5
+[[ "$PIP_MAX_ATTEMPTS" -ge 1 ]] || PIP_MAX_ATTEMPTS=3
+
+# 带重试下载：网络中断/超时时按递增间隔自动重试，
+# 最终失败返回非零，由调用方决定报错方式。
+# 用法: download_with_retry MODE URL DEST [CA_FILE]
+#   MODE=redirect-follow : 跟随重定向（curl -fsSL）
+#   MODE=no-redirect     : 不跟随重定向且强制 HTTPS（本脚本用，
+#                          保持「初始 URL 已预先授权、不得跳转」的安全语义）
+download_with_retry() {
+  local mode="$1" url="$2" dest="$3" ca_file="${4:-}"
+  local curl_args
+  if [[ "$mode" == "no-redirect" ]]; then
+    curl_args=(-fsS --proto =https)
+  elif [[ -n "$ca_file" ]]; then
+    curl_args=(-fsSL --cacert "$ca_file" --proto =https)
+  else
+    curl_args=(-fsSL)
+  fi
+  local attempt
+  for ((attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++)); do
+    if curl "${curl_args[@]}" "$url" -o "$dest"; then
+      return 0
+    fi
+    rm -f "$dest"
+    if [[ $attempt -lt $DOWNLOAD_MAX_ATTEMPTS ]]; then
+      log "下载失败，准备重试 ($attempt/$DOWNLOAD_MAX_ATTEMPTS): $url"
+      sleep $((attempt * DOWNLOAD_RETRY_BASE_SECONDS))
+    fi
+  done
+  log "下载失败，已重试 $DOWNLOAD_MAX_ATTEMPTS 次: $url"
+  return 1
+}
+
+# 带重试执行 pip install：下载中断/网络失败时按递增间隔自动重试，
+# 最终失败返回非零，由调用方决定报错方式（回滚或 die）。
+# 用法: pip_install_with_retry <pip install 参数...>
+pip_install_with_retry() {
+  local attempt
+  for ((attempt = 1; attempt <= PIP_MAX_ATTEMPTS; attempt++)); do
+    if "$VENV_PYTHON" -m pip install "$@"; then
+      return 0
+    fi
+    if [[ $attempt -lt $PIP_MAX_ATTEMPTS ]]; then
+      log "pip install 失败，准备重试 ($attempt/$PIP_MAX_ATTEMPTS)"
+      sleep $((attempt * PIP_RETRY_BASE_SECONDS))
+    fi
+  done
+  log "pip install 重试 $PIP_MAX_ATTEMPTS 次后仍失败"
+  return 1
+}
 
 usage() {
   cat <<'EOF'
@@ -41,6 +107,7 @@ Usage: upgrade.sh [options]
   --requirements-sha256 HASH   requirements.txt SHA-256
   --wheelhouse-url URL         离线 wheelhouse 下载地址（可选）
   --wheelhouse-sha256 HASH     wheelhouse SHA-256（可选）
+  --pip-index-url URL          pip 索引源（默认：环境变量 PIP_INDEX_URL 或清华镜像）
   --service-name NAME          服务名（默认 node-client）
   --gateway-endpoint HOST:PORT 升级时写入/更新 Go 网关 mTLS gRPC 地址（可选）
   --bootstrap-token TOKEN      升级时写入一次性 PKI bootstrap_token（可选）
@@ -59,6 +126,7 @@ while [[ $# -gt 0 ]]; do
     --requirements-sha256) REQUIREMENTS_SHA256="${2:-}"; shift 2 ;;
     --wheelhouse-url) WHEELHOUSE_URL="${2:-}"; shift 2 ;;
     --wheelhouse-sha256) WHEELHOUSE_SHA256="${2:-}"; shift 2 ;;
+    --pip-index-url) PIP_INDEX_URL_ARG="${2:-}"; shift 2 ;;
     --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
     --gateway-endpoint) GATEWAY_ENDPOINT="${2:-}"; shift 2 ;;
     --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
@@ -75,6 +143,9 @@ done
 VENV_PYTHON="${VENV_DIR}/bin/python"
 [[ -x "$VENV_PYTHON" || -x "${VENV_DIR}/bin/python3" ]] || die "venv python 不存在: $VENV_DIR"
 [[ -x "$VENV_PYTHON" ]] || VENV_PYTHON="${VENV_DIR}/bin/python3"
+
+# pip 索引源最终取值：参数 > 环境变量 PIP_INDEX_URL > 内置国内镜像默认
+PIP_INDEX_URL="${PIP_INDEX_URL_ARG:-${PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}}"
 
 # ---- 工具 ----
 verify_sha256() {
@@ -117,8 +188,8 @@ main() {
   # 1. 下载并校验源码包
   log "下载源码包"
   local src_archive="${tmp_dir}/source.tar.gz"
-  # 不跟随重定向，避免初始 URL 校验后被跳转至未授权私网或元数据地址。
-  curl -fsS --proto '=https' "$SOURCE_URL" -o "$src_archive"
+  # 不跟随重定向，避免初始 URL 校验后被跳转至未授权私网或元数据地址（download_with_retry no-redirect 保持该语义）
+  download_with_retry no-redirect "$SOURCE_URL" "$src_archive" || die "源码包下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$src_archive" "$SOURCE_SHA256"
 
   # 防路径穿越
@@ -129,7 +200,7 @@ main() {
   # 2. 下载并校验 requirements
   log "下载 requirements"
   local req_file="${tmp_dir}/requirements.txt"
-  curl -fsS --proto '=https' "$REQUIREMENTS_URL" -o "$req_file"
+  download_with_retry no-redirect "$REQUIREMENTS_URL" "$req_file" || die "requirements 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$req_file" "$REQUIREMENTS_SHA256"
 
   # 3. 可选 wheelhouse
@@ -138,7 +209,7 @@ main() {
     log "下载 wheelhouse"
     wh_dir="${tmp_dir}/wheelhouse"
     mkdir -p "$wh_dir"
-    curl -fsS --proto '=https' "$WHEELHOUSE_URL" -o "${wh_dir}/wheelhouse.tar.gz"
+    download_with_retry no-redirect "$WHEELHOUSE_URL" "${wh_dir}/wheelhouse.tar.gz" || die "wheelhouse 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
     verify_sha256 "${wh_dir}/wheelhouse.tar.gz" "$WHEELHOUSE_SHA256"
     tar -xzf "${wh_dir}/wheelhouse.tar.gz" -C "$wh_dir"
   fi
@@ -169,7 +240,7 @@ main() {
   # 6. 更新依赖（在新源码就位前，用现有 venv pip install 新 requirements）
   log "更新依赖"
   if [[ -n "$wh_dir" ]]; then
-    "$VENV_PYTHON" -m pip install --no-index --find-links "$wh_dir" -r "$req_file" || {
+    pip_install_with_retry --no-index --find-links "$wh_dir" -r "$req_file" || {
       log "依赖更新失败，回滚备份"
       rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
       mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
@@ -177,7 +248,7 @@ main() {
       die "pip install 依赖失败"
     }
   else
-    "$VENV_PYTHON" -m pip install -r "$req_file" || {
+    pip_install_with_retry --index-url "$PIP_INDEX_URL" -r "$req_file" || {
       log "依赖更新失败，回滚备份"
       rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
       mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
@@ -276,4 +347,7 @@ PY
   log "升级脚本结束"
 }
 
-main "$@"
+# 被测试 source 时只执行参数解析与校验，不跑主流程
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

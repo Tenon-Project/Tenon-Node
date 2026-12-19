@@ -19,6 +19,11 @@ REQUIREMENTS_URL=""
 REQUIREMENTS_SHA256=""
 WHEELHOUSE_URL=""
 WHEELHOUSE_SHA256=""
+# pip 索引源：--pip-index-url 参数 > 环境变量 PIP_INDEX_URL > 内置默认（国内镜像）。
+# 国内节点访问海外 PyPI 慢且易在下载中途断开（pip 报 hash 失配/IncompleteRead），
+# 默认走清华镜像；海外部署可用 --pip-index-url 或 PIP_INDEX_URL 覆盖（如 https://pypi.org/simple）。
+PIP_INDEX_URL_DEFAULT="https://pypi.tuna.tsinghua.edu.cn/simple"
+PIP_INDEX_URL_ARG=""
 INSTALL_DOCKER="skip"
 SERVICE_NAME="node-client"
 SERVICE_TEMPLATE_PATH=""
@@ -43,6 +48,68 @@ log() { printf '[install] %s\n' "$*" >&2; }
 warn() { printf '[install][WARN] %s\n' "$*" >&2; }
 die() { printf '[install][ERROR] %s\n' "$*" >&2; exit 1; }
 
+# ---- 网络重试参数（可用环境变量调整特殊网络环境，非法值回落默认） ----
+DOWNLOAD_MAX_ATTEMPTS="${TENON_DOWNLOAD_MAX_ATTEMPTS:-5}"
+DOWNLOAD_RETRY_BASE_SECONDS="${TENON_DOWNLOAD_RETRY_BASE_SECONDS:-2}"
+PIP_MAX_ATTEMPTS="${TENON_PIP_MAX_ATTEMPTS:-3}"
+PIP_RETRY_BASE_SECONDS="${TENON_PIP_RETRY_BASE_SECONDS:-5}"
+[[ "$DOWNLOAD_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || DOWNLOAD_MAX_ATTEMPTS=5
+[[ "$DOWNLOAD_RETRY_BASE_SECONDS" =~ ^[0-9]+$ ]] || DOWNLOAD_RETRY_BASE_SECONDS=2
+[[ "$PIP_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || PIP_MAX_ATTEMPTS=3
+[[ "$PIP_RETRY_BASE_SECONDS" =~ ^[0-9]+$ ]] || PIP_RETRY_BASE_SECONDS=5
+# 尝试次数最小为 1：0 语义是「零次尝试直接失败」（歧义），钳制回默认
+[[ "$DOWNLOAD_MAX_ATTEMPTS" -ge 1 ]] || DOWNLOAD_MAX_ATTEMPTS=5
+[[ "$PIP_MAX_ATTEMPTS" -ge 1 ]] || PIP_MAX_ATTEMPTS=3
+
+# 带重试下载：网络中断/超时时按递增间隔自动重试，
+# 最终失败返回非零，由调用方决定报错方式。
+# 用法: download_with_retry MODE URL DEST [CA_FILE]
+#   MODE=redirect-follow : 跟随重定向（curl -fsSL，本脚本用）
+#   MODE=no-redirect     : 不跟随重定向且强制 HTTPS（upgrade.sh 用，
+#                          保持「初始 URL 已预先授权、不得跳转」的安全语义）
+download_with_retry() {
+  local mode="$1" url="$2" dest="$3" ca_file="${4:-}"
+  local curl_args
+  if [[ "$mode" == "no-redirect" ]]; then
+    curl_args=(-fsS --proto =https)
+  elif [[ -n "$ca_file" ]]; then
+    curl_args=(-fsSL --cacert "$ca_file" --proto =https)
+  else
+    curl_args=(-fsSL)
+  fi
+  local attempt
+  for ((attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++)); do
+    if curl "${curl_args[@]}" "$url" -o "$dest"; then
+      return 0
+    fi
+    rm -f "$dest"
+    if [[ $attempt -lt $DOWNLOAD_MAX_ATTEMPTS ]]; then
+      log "下载失败，准备重试 ($attempt/$DOWNLOAD_MAX_ATTEMPTS): $url"
+      sleep $((attempt * DOWNLOAD_RETRY_BASE_SECONDS))
+    fi
+  done
+  log "下载失败，已重试 $DOWNLOAD_MAX_ATTEMPTS 次: $url"
+  return 1
+}
+
+# 带重试执行 pip install：下载中断/网络失败时按递增间隔自动重试，
+# 最终失败返回非零，由调用方决定报错方式（die 或回滚）。
+# 用法: pip_install_with_retry <pip install 参数...>
+pip_install_with_retry() {
+  local attempt
+  for ((attempt = 1; attempt <= PIP_MAX_ATTEMPTS; attempt++)); do
+    if "$VENV_PYTHON" -m pip install "$@"; then
+      return 0
+    fi
+    if [[ $attempt -lt $PIP_MAX_ATTEMPTS ]]; then
+      log "pip install 失败，准备重试 ($attempt/$PIP_MAX_ATTEMPTS)"
+      sleep $((attempt * PIP_RETRY_BASE_SECONDS))
+    fi
+  done
+  log "pip install 重试 $PIP_MAX_ATTEMPTS 次后仍失败"
+  return 1
+}
+
 usage() {
   cat <<'EOF'
 Usage: install.sh [options]
@@ -55,6 +122,7 @@ Usage: install.sh [options]
   --requirements-sha256 HASH   requirements.txt SHA-256
   --wheelhouse-url URL         离线 wheelhouse 下载地址（可选）
   --wheelhouse-sha256 HASH     wheelhouse SHA-256（可选）
+  --pip-index-url URL          pip 索引源（默认：环境变量 PIP_INDEX_URL 或清华镜像）
   --install-docker auto|skip   是否自动安装 Docker（默认 skip）
   --service-name NAME          服务名（默认 node-client）
   --service-template PATH      systemd/OpenRC 服务模板路径（可选）
@@ -86,6 +154,7 @@ while [[ $# -gt 0 ]]; do
     --requirements-sha256) REQUIREMENTS_SHA256="${2:-}"; shift 2 ;;
     --wheelhouse-url) WHEELHOUSE_URL="${2:-}"; shift 2 ;;
     --wheelhouse-sha256) WHEELHOUSE_SHA256="${2:-}"; shift 2 ;;
+    --pip-index-url) PIP_INDEX_URL_ARG="${2:-}"; shift 2 ;;
     --install-docker) INSTALL_DOCKER="${2:-skip}"; shift 2 ;;
     --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
     --service-template) SERVICE_TEMPLATE_PATH="${2:-}"; shift 2 ;;
@@ -112,6 +181,9 @@ done
 [[ -n "$SOURCE_URL" && -n "$SOURCE_SHA256" ]] || die "Missing --source-url/--source-sha256"
 [[ -n "$REQUIREMENTS_URL" && -n "$REQUIREMENTS_SHA256" ]] || die "Missing --requirements-url/--requirements-sha256"
 [[ -z "$VENV_DIR" ]] && VENV_DIR="${INSTALL_DIR}/venv"
+
+# pip 索引源最终取值：参数 > 环境变量 PIP_INDEX_URL > 内置国内镜像默认
+PIP_INDEX_URL="${PIP_INDEX_URL_ARG:-${PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}}"
 
 CONFIG_PATH="${INSTALL_DIR}/${CONFIG_NAME}"
 VENV_PYTHON="${VENV_DIR}/bin/python"
@@ -198,7 +270,8 @@ create_venv() {
   else
     die "venv 创建后未找到 python 解释器: $venv_bin"
   fi
-  "$VENV_PYTHON" -m pip install --upgrade pip
+  pip_install_with_retry --upgrade pip --index-url "$PIP_INDEX_URL" \
+    || die "pip 自升级失败（已重试 $PIP_MAX_ATTEMPTS 次）"
 }
 
 # ============================================================
@@ -209,12 +282,15 @@ install_deps() {
   if [[ -n "$WHEELHOUSE_URL" ]]; then
     local wh_dir="${INSTALL_DIR}/.wheelhouse"
     mkdir -p "$wh_dir"
-    curl -fsSL ${TENON_WHEELHOUSE_CA:+--cacert "$TENON_WHEELHOUSE_CA" --proto =https} "$WHEELHOUSE_URL" -o "${wh_dir}/wheelhouse.tar.gz"
+    download_with_retry redirect-follow "$WHEELHOUSE_URL" "${wh_dir}/wheelhouse.tar.gz" "${TENON_WHEELHOUSE_CA:-}" \
+      || die "wheelhouse 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
     verify_sha256 "${wh_dir}/wheelhouse.tar.gz" "$WHEELHOUSE_SHA256"
     tar -xzf "${wh_dir}/wheelhouse.tar.gz" -C "$wh_dir"
-    "$VENV_PYTHON" -m pip install --no-index --find-links "$wh_dir" -r "$req_file"
+    pip_install_with_retry --no-index --find-links "$wh_dir" -r "$req_file" \
+      || die "依赖安装失败（离线 wheelhouse，已重试 $PIP_MAX_ATTEMPTS 次）"
   else
-    "$VENV_PYTHON" -m pip install -r "$req_file"
+    pip_install_with_retry --index-url "$PIP_INDEX_URL" -r "$req_file" \
+      || die "依赖安装失败（已重试 $PIP_MAX_ATTEMPTS 次）"
   fi
 }
 
@@ -223,7 +299,8 @@ install_deps() {
 # ============================================================
 deploy_source() {
   local src_archive="${INSTALL_DIR}/.source.tar.gz"
-  curl -fsSL ${TENON_SOURCE_CA:+--cacert "$TENON_SOURCE_CA" --proto =https} "$SOURCE_URL" -o "$src_archive"
+  download_with_retry redirect-follow "$SOURCE_URL" "$src_archive" "${TENON_SOURCE_CA:-}" \
+    || die "源码包下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$src_archive" "$SOURCE_SHA256"
   # 解包到临时目录再原子替换，避免半成品
   local staging="${INSTALL_DIR}/.source-staging"
@@ -526,11 +603,13 @@ main() {
   py_bin="$(resolve_python)"
 
   log "步骤3: 创建虚拟环境"
+  log "pip 索引: $PIP_INDEX_URL"
   create_venv "$py_bin"
 
   log "步骤4: 下载并校验 requirements"
   local req_file="${INSTALL_DIR}/requirements.txt"
-  curl -fsSL ${TENON_REQUIREMENTS_CA:+--cacert "$TENON_REQUIREMENTS_CA" --proto =https} "$REQUIREMENTS_URL" -o "$req_file"
+  download_with_retry redirect-follow "$REQUIREMENTS_URL" "$req_file" "${TENON_REQUIREMENTS_CA:-}" \
+    || die "requirements 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$req_file" "$REQUIREMENTS_SHA256"
 
   log "步骤4.1: 安装依赖"
@@ -590,4 +669,7 @@ main() {
   log "安装完成: $SERVICE_NAME @ $INSTALL_DIR"
 }
 
-main "$@"
+# 被测试 source 时只执行参数解析与校验，不跑主流程
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
