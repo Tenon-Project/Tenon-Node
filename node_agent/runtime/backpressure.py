@@ -1,7 +1,7 @@
 """背压控制"""
 from __future__ import annotations
 import asyncio
-from util.logger import Log
+from utils.logger import logger
 
 
 class BackpressureController:
@@ -13,7 +13,7 @@ class BackpressureController:
         if self._semaphore.locked():
             self._dropped += 1
             if self._dropped % 100 == 0:
-                Log.warning(f"Backpressure: {self._dropped} requests dropped")
+                logger.warning(f"Backpressure: {self._dropped} requests dropped")
         await self._semaphore.acquire()
 
     def release(self):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import shutil
-from util.logger import Log
 from node_agent.security.paths import safe_join, validate_filename
 
 

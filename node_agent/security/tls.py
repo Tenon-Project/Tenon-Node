@@ -30,6 +30,7 @@ class NodeTlsClientConfig:
     ca_file: str
     client_cert_file: str
     client_key_file: str
+    panel_ca_file: str = ""
 
     @classmethod
     def from_runtime_config(cls, config: dict[str, object]) -> "NodeTlsClientConfig":
@@ -39,6 +40,7 @@ class NodeTlsClientConfig:
         return cls(
             enabled=bool(server.get("enable_SSL", False)),
             require_mtls=bool(server.get("require_mtls", False)),
+            panel_ca_file=str(server.get("panel_tls_ca_file") or "").strip(),
             ca_file=str(server.get("tls_ca_file") or "").strip(),
             client_cert_file=str(server.get("tls_client_cert_file") or "").strip(),
             client_key_file=str(server.get("tls_client_key_file") or "").strip(),
@@ -58,6 +60,21 @@ def _regular_file(path_value: str, label: str, *, private: bool = False) -> str:
     return str(resolved)
 
 
+def _https_context(tls: NodeTlsClientConfig) -> ssl.SSLContext:
+    if tls.panel_ca_file:
+        context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+        context.load_verify_locations(cafile=_regular_file(tls.panel_ca_file, "panel_tls_ca_file"))
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    else:
+        ca_file = _regular_file(tls.ca_file, "tls_ca_file") if tls.ca_file else None
+        context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    _configure_pq_tls_groups(context)
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
 def build_panel_ssl_context(config: dict[str, object]) -> ssl.SSLContext | None:
     """构建验证 Panel 服务证书并可携带节点客户端证书的上下文。"""
     tls = NodeTlsClientConfig.from_runtime_config(config)
@@ -65,12 +82,7 @@ def build_panel_ssl_context(config: dict[str, object]) -> ssl.SSLContext | None:
         if tls.require_mtls:
             raise ValueError("require_mtls=true 时必须启用 SSL")
         return None
-    ca_file = _regular_file(tls.ca_file, "tls_ca_file") if tls.ca_file else None
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
-    context.minimum_version = ssl.TLSVersion.TLSv1_3
-    _configure_pq_tls_groups(context)
-    context.check_hostname = True
-    context.verify_mode = ssl.CERT_REQUIRED
+    context = _https_context(tls)
     has_cert = bool(tls.client_cert_file)
     has_key = bool(tls.client_key_file)
     if has_cert != has_key:
@@ -89,12 +101,7 @@ def build_artifact_ssl_context(config: dict[str, object]) -> ssl.SSLContext | No
     tls = NodeTlsClientConfig.from_runtime_config(config)
     if not tls.enabled:
         return None
-    ca_file = _regular_file(tls.ca_file, "tls_ca_file") if tls.ca_file else None
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
-    context.minimum_version = ssl.TLSVersion.TLSv1_3
-    _configure_pq_tls_groups(context)
-    context.check_hostname = True
-    context.verify_mode = ssl.CERT_REQUIRED
+    context = _https_context(tls)
     return context
 
 

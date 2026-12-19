@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
-from util.logger import Log
+from utils.logger import logger
 
 
 class ProcessService:
@@ -27,7 +27,7 @@ class ProcessService:
                     continue
             return processes
         except Exception as e:
-            Log.error(f"Get process list failed: {e}")
+            logger.error(f"Get process list failed: {e}")
             return []
 
     def kill_process(self, pid: int, tree: bool = False) -> bool:
@@ -43,14 +43,14 @@ class ProcessService:
                     except psutil.NoSuchProcess:
                         pass
             proc.kill()
-            Log.info(f"Process {pid} killed (tree={tree})")
+            logger.info(f"Process {pid} killed (tree={tree})")
             return True
         except psutil.NoSuchProcess:
-            Log.warning(f"Process {pid} not found")
+            logger.warning(f"Process {pid} not found")
             return False
         except psutil.AccessDenied:
-            Log.warning(f"Access denied killing process {pid}")
+            logger.warning(f"Access denied killing process {pid}")
             return False
         except Exception as e:
-            Log.error(f"Kill process {pid} failed: {e}")
+            logger.error(f"Kill process {pid} failed: {e}")
             return False

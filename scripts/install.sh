@@ -209,7 +209,7 @@ install_deps() {
   if [[ -n "$WHEELHOUSE_URL" ]]; then
     local wh_dir="${INSTALL_DIR}/.wheelhouse"
     mkdir -p "$wh_dir"
-    curl -fsSL "$WHEELHOUSE_URL" -o "${wh_dir}/wheelhouse.tar.gz"
+    curl -fsSL ${TENON_WHEELHOUSE_CA:+--cacert "$TENON_WHEELHOUSE_CA" --proto =https} "$WHEELHOUSE_URL" -o "${wh_dir}/wheelhouse.tar.gz"
     verify_sha256 "${wh_dir}/wheelhouse.tar.gz" "$WHEELHOUSE_SHA256"
     tar -xzf "${wh_dir}/wheelhouse.tar.gz" -C "$wh_dir"
     "$VENV_PYTHON" -m pip install --no-index --find-links "$wh_dir" -r "$req_file"
@@ -223,7 +223,7 @@ install_deps() {
 # ============================================================
 deploy_source() {
   local src_archive="${INSTALL_DIR}/.source.tar.gz"
-  curl -fsSL "$SOURCE_URL" -o "$src_archive"
+  curl -fsSL ${TENON_SOURCE_CA:+--cacert "$TENON_SOURCE_CA" --proto =https} "$SOURCE_URL" -o "$src_archive"
   verify_sha256 "$src_archive" "$SOURCE_SHA256"
   # 解包到临时目录再原子替换，避免半成品
   local staging="${INSTALL_DIR}/.source-staging"
@@ -530,7 +530,7 @@ main() {
 
   log "步骤4: 下载并校验 requirements"
   local req_file="${INSTALL_DIR}/requirements.txt"
-  curl -fsSL "$REQUIREMENTS_URL" -o "$req_file"
+  curl -fsSL ${TENON_REQUIREMENTS_CA:+--cacert "$TENON_REQUIREMENTS_CA" --proto =https} "$REQUIREMENTS_URL" -o "$req_file"
   verify_sha256 "$req_file" "$REQUIREMENTS_SHA256"
 
   log "步骤4.1: 安装依赖"

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from util.logger import Log
+from utils.logger import logger
 
 
 def _loadavg_values(psutil_module) -> list:
@@ -44,5 +44,5 @@ class TelemetryService:
                 "loadavg_15": loadavg[2],
             }
         except Exception as e:
-            Log.error(f"Telemetry collection failed: {e}")
+            logger.error(f"Telemetry collection failed: {e}")
             return {"node_uuid": self._node_uuid, "timestamp": int(time.time()), "error": str(e)}

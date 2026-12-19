@@ -34,6 +34,7 @@ _ALLOWED_SET_KEYS = {
     "server.enable_SSL",
     "server.require_mtls",
     "server.tls_ca_file",
+    "server.panel_tls_ca_file",
     "server.tls_client_cert_file",
     "server.tls_client_key_file",
     "server.re_connect",
@@ -66,6 +67,7 @@ client_token = ""
 # 强制要求节点客户端证书（启用前必须配置证书和私钥）
 require_mtls = false
 # 私有 CA、节点客户端证书和私钥路径
+panel_tls_ca_file = ""
 tls_ca_file = ""
 tls_client_cert_file = ""
 tls_client_key_file = ""

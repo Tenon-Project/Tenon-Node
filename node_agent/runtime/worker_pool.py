@@ -2,7 +2,6 @@
 from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
-from util.logger import Log
 
 _io_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="node-io")
 _cpu_pool = ProcessPoolExecutor(max_workers=2)

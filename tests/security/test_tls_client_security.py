@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import certifi
 import pytest
 
 from node_agent.security.tls import build_artifact_ssl_context, build_panel_ssl_context
@@ -168,3 +169,18 @@ def test_doctor_rejects_symlinked_config(tmp_path: Path) -> None:
     ok, detail = _check_config(str(linked_config))
     assert ok is False
     assert "符号链接" in detail
+
+
+def test_panel_trust_is_independent_of_enrollment_ca(tmp_path):
+    import ssl
+
+    ca = tmp_path / "panel.pem"
+    config = {"server": {"enable_SSL": True, "panel_tls_ca_file": str(ca),
+                         "tls_ca_file": str(tmp_path / "gateway.pem")}}
+    with pytest.raises(ValueError, match="panel_tls_ca_file"):
+        build_artifact_ssl_context(config)
+    ca.write_text(ssl.DER_cert_to_PEM_cert(ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)[0]))
+    for builder in (build_artifact_ssl_context, build_panel_ssl_context):
+        ctx = builder(config)
+        assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+        assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_3
