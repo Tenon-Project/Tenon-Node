@@ -270,8 +270,14 @@ create_venv() {
   else
     die "venv 创建后未找到 python 解释器: $venv_bin"
   fi
-  pip_install_with_retry --upgrade pip --index-url "$PIP_INDEX_URL" \
-    || die "pip 自升级失败（已重试 $PIP_MAX_ATTEMPTS 次）"
+  # pip 自升级只在在线模式执行：纯离线 wheelhouse 安装不产生联网升级，
+  # 避免离线环境因升级步联网失败；离线模式下如确需升级改用已验包。
+  if [[ -z "$WHEELHOUSE_URL" ]]; then
+    pip_install_with_retry --upgrade pip --index-url "$PIP_INDEX_URL" \
+      || die "pip 自升级失败（已重试 $PIP_MAX_ATTEMPTS 次）"
+  else
+    log "离线 wheelhouse 模式：跳过 pip 联网自升级"
+  fi
 }
 
 # ============================================================
