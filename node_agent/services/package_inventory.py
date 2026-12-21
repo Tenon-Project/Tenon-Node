@@ -77,10 +77,14 @@ def collect_package_inventory() -> dict[str, object]:
     raw = _text(argv)
     packages = _winget_entries(raw) if manager == "winget" else _line_entries(raw.splitlines(), manager)
     packages.sort(key=lambda item: (item["name"], item["version"], item["source"]))
+    try:
+        from node_agent import __version__ as agent_version
+    except Exception:
+        agent_version = ""
     return {
         "platform": profile.os_family,
         "package_manager": manager,
-        "agent_version": "",
+        "agent_version": str(agent_version or ""),
         "reboot_required": bool(profile.reboot_required),
         "truncated": len(raw.encode("utf-8", errors="replace")) >= MAX_OUTPUT_BYTES or len(packages) >= MAX_PACKAGES,
         "packages": packages,

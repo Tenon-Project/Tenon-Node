@@ -9,8 +9,6 @@ from node_agent.gen.tenon_proto.tenon.node.v1.terminal_grpc import TerminalServi
 from node_agent.rpc.context import get_rpc_context
 from node_agent.rpc.registry import RpcModuleRegistry
 from node_agent.services.terminal import TerminalService
-from utils.crypto import NodeCryptoError, decrypt_ephemeral_token
-from utils.logger import logger
 from utils.security import coerce_int
 
 REGISTRY = RpcModuleRegistry("terminal")
@@ -47,22 +45,6 @@ class _TerminalSessionBridge:
                 self._loop.call_soon_threadsafe(self._out_queue.put_nowait, frame)
 
 
-def _decrypt_terminal_password(token: str, encrypted: str) -> str:
-    if not encrypted:
-        return ""
-    try:
-        data = decrypt_ephemeral_token(
-            token.encode("utf-8"),
-            str(encrypted),
-            domain="node_terminal_credential",
-            max_age_seconds=45,
-        )
-        return str(data.get("password") or "")
-    except (NodeCryptoError, ValueError, TypeError) as exc:
-        logger.warning(f"终端密码票据解密失败: {exc}")
-        return ""
-
-
 @REGISTRY.rpc_method(
     TerminalServiceStub,
     "OpenSession",
@@ -93,17 +75,20 @@ async def open_session(stream: Any) -> None:
             kind = client_frame.WhichOneof("frame")
             if kind == "create_session":
                 req = client_frame.create_session
-                password = _decrypt_terminal_password(ctx.token_getter(), req.password_encrypted)
-                allow_unknown = bool(ctx.safe_config().get("allow_unknown_ssh_host", False))
-                port = coerce_int(req.port, 22, minimum=1, maximum=65535)
+                # 纯本地 PTY：优先使用节点配置中的默认降权用户；仅当显式传入 os_user 时才切换用户，
+                # 绝不回退到 req.username（那是面板审计操作者用户名，不是目标主机系统账号）。
+                configured_user = str(ctx.safe_config().get("terminal_default_user") or "").strip()
+                requested_user = str(req.os_user or "").strip()
+                effective_user = configured_user or requested_user
+                requested_shell = str(req.shell or "").strip()
+                cols = coerce_int(req.cols, 80, minimum=20, maximum=300)
+                rows = coerce_int(req.rows, 24, minimum=5, maximum=120)
                 session_uuid, ok = await asyncio.to_thread(
                     tty.create_session,
-                    req.host,
-                    port,
-                    req.username,
-                    password,
-                    allow_unknown,
-                    bool(req.allow_pivot),
+                    os_user=effective_user,
+                    shell=requested_shell,
+                    cols=cols,
+                    rows=rows,
                 )
                 if ok and session_uuid:
                     sid = str(session_uuid)
@@ -116,15 +101,13 @@ async def open_session(stream: Any) -> None:
                             )
                         )
                     )
-                    if req.cols and req.rows:
-                        tty.resize(sid, req.cols, req.rows)
                     tty.terminal_output(sid, bridge)
                 else:
                     await out_queue.put(
                         terminal_pb2.TerminalServerFrame(
                             login_failed=terminal_pb2.TerminalLoginFailed(
                                 index=str(req.index or ""),
-                                reason="SSH login failed",
+                                reason="Local PTY session failed to start",
                             )
                         )
                     )

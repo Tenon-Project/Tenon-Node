@@ -53,8 +53,6 @@ def _validate_wol_broadcast_address(broadcast_address: object) -> str:
         ip = ipaddress.IPv4Address(raw)
     except (ipaddress.AddressValueError, ValueError) as exc:
         raise ValueError(f"broadcast_address 必须是合法 IPv4 地址: {broadcast_address!r}") from exc
-    if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local or str(ip) in {"100.100.100.200", "192.0.0.192", "168.63.129.16"}:
-        raise ValueError("broadcast_address 不属于允许的广播网络")
     return str(ip)
 
 

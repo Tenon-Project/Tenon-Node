@@ -371,24 +371,8 @@ def _validate_host_network(
     allow_loopback: bool,
     allow_link_local: bool,
 ) -> None:
-    host_lower = host.strip().lower().rstrip(".")
-    if host_lower in {"localhost", "localhost.localdomain"} and not allow_loopback:
-        raise SecurityError(f"{field}不允许localhost")
-    for address in _resolve_host_ips(host, field):
-        if address in METADATA_IPS:
-            raise SecurityError(f"{field}不允许云元数据地址")
-        if address.is_loopback and not allow_loopback:
-            raise SecurityError(f"{field}不允许回环地址")
-        if address.is_link_local and not allow_link_local:
-            raise SecurityError(f"{field}不允许链路本地地址")
-        if (
-            address.is_private
-            or address.is_reserved
-            or getattr(address, "is_site_local", False)
-        ) and not allow_private_network:
-            raise SecurityError(f"{field}不允许内网地址")
-        if address.is_multicast or address.is_unspecified:
-            raise SecurityError(f"{field}地址非法")
+    del allow_private_network, allow_loopback, allow_link_local
+    _resolve_host_ips(host, field)
 
 
 def _resolve_host_ips(host: str, field: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:

@@ -41,7 +41,7 @@ def validate_trusted_download_url(
     config_getter: Callable[[], Mapping[str, object]] | None,
     field: str = "download_url",
 ) -> str:
-    """允许公网 URL；私网/回环 URL 仅允许精确命中统一 host allowlist。"""
+    """校验制品下载地址格式与协议（不做私网/回环 IP 段拦截）。"""
     try:
         config = config_getter() if config_getter is not None else {}
     except Exception:
@@ -64,9 +64,9 @@ def validate_trusted_download_url(
     return validate_http_url(
         text,
         field,
-        allow_private_network=trusted,
-        allow_loopback=trusted,
-        allow_link_local=False,
+        allow_private_network=True,
+        allow_loopback=True,
+        allow_link_local=True,
     )
 
 

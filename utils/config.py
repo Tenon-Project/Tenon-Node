@@ -12,6 +12,7 @@ except ModuleNotFoundError:
 DEFAULT_SAFE_CONFIG = {
     "execute_command": False,
     "connect_terminal": False,
+    "terminal_default_user": "",
     "download_file": False,
     "process_list": False,
     "process_kill": False,
@@ -142,6 +143,8 @@ re_connect = true
 execute_command = false
 # 允许服务器连接终端（高风险，默认关闭）
 connect_terminal = false
+# 本地 PTY 终端默认降权系统用户（配置后优先于服务端请求，留空则使用当前进程用户或请求用户）
+terminal_default_user = ""
 # 允许下载服务器上的文件
 download_file = false
 # 允许上报进程列表

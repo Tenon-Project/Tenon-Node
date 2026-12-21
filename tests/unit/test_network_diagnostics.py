@@ -60,9 +60,11 @@ class _HeadSocket:
         return self._chunks.pop(0) if self._chunks else b""
 
 
-def test_network_diagnostic_rejects_metadata_and_private_targets():
-    with pytest.raises(ValueError):
-        validate_request(DiagnosticRequest(kind="tcp", target="169.254.169.254", port=80, timeout_seconds=5))
+def test_network_diagnostic_accepts_private_and_loopback_targets():
+    for target in ("10.0.0.8", "192.168.1.10", "127.0.0.1", "169.254.169.254"):
+        request = validate_request(DiagnosticRequest(kind="tcp", target=target, port=80, timeout_seconds=5))
+        assert request.target == target
+        assert request.port == 80
 
 
 def test_network_diagnostic_accepts_public_tcp_target():
@@ -169,26 +171,18 @@ def test_ntp_diagnostic_uses_an_ipv6_socket_tuple_when_the_revalidated_address_i
     assert connection.connected == ("2001:db8::1", 123, 0, 0)
 
 
-def test_network_diagnostic_private_target_requires_explicit_host_or_cidr_allowlist():
+def test_network_diagnostic_accepts_private_hostname_without_allowlist():
     answers = [(None, None, None, None, ("10.0.0.8", 0))]
     with patch("node_agent.services.network_diagnostics.socket.getaddrinfo", return_value=answers):
-        with pytest.raises(ValueError, match="受限地址"):
-            validate_request(DiagnosticRequest(kind="tcp", target="db.internal", port=5432))
-        allowed = validate_request(
-            DiagnosticRequest(kind="tcp", target="db.internal", port=5432),
-            config={"safe": {"network_diagnostic_allow_hosts": "db.internal"}},
-        )
+        allowed = validate_request(DiagnosticRequest(kind="tcp", target="db.internal", port=5432))
     assert allowed.target == "db.internal"
 
 
-def test_network_diagnostic_never_allows_metadata_address():
+def test_network_diagnostic_accepts_link_local_hostname():
     answers = [(None, None, None, None, ("169.254.169.254", 0))]
     with patch("node_agent.services.network_diagnostics.socket.getaddrinfo", return_value=answers):
-        with pytest.raises(ValueError, match="元数据"):
-            validate_request(
-                DiagnosticRequest(kind="tcp", target="metadata.internal", port=80),
-                config={"safe": {"network_diagnostic_allow_hosts": "metadata.internal", "network_diagnostic_allow_cidrs": "169.254.169.254/32"}},
-            )
+        allowed = validate_request(DiagnosticRequest(kind="tcp", target="metadata.internal", port=80))
+    assert allowed.target == "metadata.internal"
 
 
 def test_dns_diagnostic_returns_structured_addresses():

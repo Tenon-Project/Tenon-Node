@@ -7,24 +7,20 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class TerminalCreateSession(_message.Message):
-    __slots__ = ("index", "host", "port", "username", "password_encrypted", "cols", "rows", "allow_pivot")
+    __slots__ = ("index", "username", "cols", "rows", "os_user", "shell")
     INDEX_FIELD_NUMBER: _ClassVar[int]
-    HOST_FIELD_NUMBER: _ClassVar[int]
-    PORT_FIELD_NUMBER: _ClassVar[int]
     USERNAME_FIELD_NUMBER: _ClassVar[int]
-    PASSWORD_ENCRYPTED_FIELD_NUMBER: _ClassVar[int]
     COLS_FIELD_NUMBER: _ClassVar[int]
     ROWS_FIELD_NUMBER: _ClassVar[int]
-    ALLOW_PIVOT_FIELD_NUMBER: _ClassVar[int]
+    OS_USER_FIELD_NUMBER: _ClassVar[int]
+    SHELL_FIELD_NUMBER: _ClassVar[int]
     index: str
-    host: str
-    port: int
     username: str
-    password_encrypted: str
     cols: int
     rows: int
-    allow_pivot: bool
-    def __init__(self, index: _Optional[str] = ..., host: _Optional[str] = ..., port: _Optional[int] = ..., username: _Optional[str] = ..., password_encrypted: _Optional[str] = ..., cols: _Optional[int] = ..., rows: _Optional[int] = ..., allow_pivot: bool = ...) -> None: ...
+    os_user: str
+    shell: str
+    def __init__(self, index: _Optional[str] = ..., username: _Optional[str] = ..., cols: _Optional[int] = ..., rows: _Optional[int] = ..., os_user: _Optional[str] = ..., shell: _Optional[str] = ...) -> None: ...
 
 class TerminalInput(_message.Message):
     __slots__ = ("uuid", "data", "command")

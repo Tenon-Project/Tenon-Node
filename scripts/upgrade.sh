@@ -48,18 +48,15 @@ PIP_RETRY_BASE_SECONDS="${TENON_PIP_RETRY_BASE_SECONDS:-5}"
 # 带重试下载：网络中断/超时时按递增间隔自动重试，
 # 最终失败返回非零，由调用方决定报错方式。
 # 用法: download_with_retry MODE URL DEST [CA_FILE]
-#   MODE=redirect-follow : 跟随重定向（curl -fsSL）
-#   MODE=no-redirect     : 不跟随重定向且强制 HTTPS（本脚本用，
-#                          保持「初始 URL 已预先授权、不得跳转」的安全语义）
 download_with_retry() {
-  local mode="$1" url="$2" dest="$3" ca_file="${4:-}"
+  local mode="$1" url="$2" dest="$3" ca_file="${4:-${TENON_PANEL_CA:-}}"
   local curl_args
-  if [[ "$mode" == "no-redirect" ]]; then
+  if [[ "$mode" == "no-redirect" && -z "$ca_file" ]]; then
     curl_args=(-fsS --proto =https)
-  elif [[ -n "$ca_file" ]]; then
-    curl_args=(-fsSL --cacert "$ca_file" --proto =https)
+  elif [[ "$mode" == "no-redirect" ]]; then
+    curl_args=(-fsS --cacert "$ca_file" --proto '=https')
   else
-    curl_args=(-fsSL)
+    return 1
   fi
   local attempt
   for ((attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++)); do
@@ -68,11 +65,11 @@ download_with_retry() {
     fi
     rm -f "$dest"
     if [[ $attempt -lt $DOWNLOAD_MAX_ATTEMPTS ]]; then
-      log "下载失败，准备重试 ($attempt/$DOWNLOAD_MAX_ATTEMPTS): $url"
+      log "下载失败，准备重试 ($attempt/$DOWNLOAD_MAX_ATTEMPTS)"
       sleep $((attempt * DOWNLOAD_RETRY_BASE_SECONDS))
     fi
   done
-  log "下载失败，已重试 $DOWNLOAD_MAX_ATTEMPTS 次: $url"
+  log "下载失败，已重试 $DOWNLOAD_MAX_ATTEMPTS 次"
   return 1
 }
 
@@ -183,7 +180,12 @@ main() {
 
   local tmp_dir
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
+  trap "rm -rf -- $(printf '%q' "$tmp_dir")" EXIT
+  if [[ "${TENON_PIP_STDIN:-}" == 1 ]]; then
+    export NETRC="$tmp_dir/.netrc"
+    (umask 077; cat > "$NETRC")
+    [[ -s "$NETRC" ]] || die "缺少 pip 会话"
+  fi
 
   # 1. 下载并校验源码包
   log "下载源码包"
@@ -257,37 +259,54 @@ main() {
     }
   fi
 
-  # 7. 原子替换安装目录（保留 venv 与 data，只替换源码文件）
+  # 7. 原子替换安装目录（保留 venv / data / config.toml / logs / panel-ca.pem，只替换源码文件）
   log "替换源码文件"
-  # 保留 venv、data、config.toml
+  local preserve_dir="${tmp_dir}/preserved"
+  mkdir -p "$preserve_dir"
   if [[ -d "${INSTALL_DIR}/venv" ]]; then
-    mkdir -p "${staging}/preserved"
-    cp -a "${INSTALL_DIR}/venv" "${staging}/preserved/venv"
+    cp -a "${INSTALL_DIR}/venv" "${preserve_dir}/venv"
   fi
   if [[ -d "${INSTALL_DIR}/data" ]]; then
-    mkdir -p "${staging}/preserved"
-    cp -a "${INSTALL_DIR}/data" "${staging}/preserved/data"
+    cp -a "${INSTALL_DIR}/data" "${preserve_dir}/data"
   fi
   if [[ -f "${INSTALL_DIR}/config.toml" ]]; then
-    cp -a "${INSTALL_DIR}/config.toml" "${staging}/config.toml"
+    cp -a "${INSTALL_DIR}/config.toml" "${preserve_dir}/config.toml"
   fi
-  # 用新源码覆盖安装目录
-  rsync -a --delete --exclude 'venv' --exclude 'data' --exclude 'config.toml' "$content_root/" "$INSTALL_DIR/" 2>/dev/null || {
-    # rsync 不存在则用 cp
+  if [[ -f "${INSTALL_DIR}/panel-ca.pem" ]]; then
+    cp -a "${INSTALL_DIR}/panel-ca.pem" "${preserve_dir}/panel-ca.pem"
+  fi
+  # 用新源码替换安装目录（无 rsync 时先清除旧源码目录与 __pycache__，避免旧 .pyc 字节码 mtime 覆盖新源码）
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete \
+      --exclude 'venv' \
+      --exclude 'data' \
+      --exclude 'config.toml' \
+      --exclude 'logs' \
+      --exclude 'panel-ca.pem' \
+      "$content_root/" "$INSTALL_DIR/"
+  else
+    rm -rf "${INSTALL_DIR}/node_agent" "${INSTALL_DIR}/utils" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/preserved"
     cp -a "$content_root/." "$INSTALL_DIR/"
-  }
+  fi
+  # 清理所有旧/夹带的 Python 字节码缓存（排除 venv），确保重启后严格加载新源码
+  find "$INSTALL_DIR" -path "${INSTALL_DIR}/venv" -prune -o -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+  find "$INSTALL_DIR" -path "${INSTALL_DIR}/venv" -prune -o -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+
   # 恢复保留项
-  if [[ -d "${staging}/preserved/venv" ]]; then
+  if [[ -d "${preserve_dir}/venv" ]]; then
     rm -rf "${INSTALL_DIR}/venv"
-    cp -a "${staging}/preserved/venv" "${INSTALL_DIR}/venv"
+    cp -a "${preserve_dir}/venv" "${INSTALL_DIR}/venv"
   fi
-  if [[ -d "${staging}/preserved/data" ]]; then
+  if [[ -d "${preserve_dir}/data" ]]; then
     rm -rf "${INSTALL_DIR}/data"
-    cp -a "${staging}/preserved/data" "${INSTALL_DIR}/data"
+    cp -a "${preserve_dir}/data" "${INSTALL_DIR}/data"
   fi
-  if [[ -f "${staging}/config.toml" ]]; then
-    cp -a "${staging}/config.toml" "${INSTALL_DIR}/config.toml"
+  if [[ -f "${preserve_dir}/config.toml" ]]; then
+    cp -a "${preserve_dir}/config.toml" "${INSTALL_DIR}/config.toml"
     chmod 0600 "${INSTALL_DIR}/config.toml"
+  fi
+  if [[ -f "${preserve_dir}/panel-ca.pem" ]]; then
+    cp -a "${preserve_dir}/panel-ca.pem" "${INSTALL_DIR}/panel-ca.pem"
   fi
   if [[ -d "${INSTALL_DIR}/data/pki" ]]; then
     chmod 0700 "${INSTALL_DIR}/data/pki"

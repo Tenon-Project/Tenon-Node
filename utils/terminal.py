@@ -1,40 +1,15 @@
-import paramiko
-from utils.logger import logger
-from utils.security import DISABLED_SSH_ALGORITHMS, safe_join, safe_data_dir
+"""Deprecated legacy SSH terminal helper (removed in favor of local PTY).
+
+All interactive node terminal sessions now run over native local PTY via
+``node_agent.services.terminal.TerminalService`` with zero SSH/paramiko dependency.
+"""
+from __future__ import annotations
 
 
-class Terminal():
-    def __init__(self, allow_unknown_host: bool = False):
-        self.channel = None
-        self.client= paramiko.SSHClient()
-        known_hosts = safe_join(safe_data_dir("ssh", create=True), "known_hosts")
-        open(known_hosts, "a", encoding="utf-8").close()
-        self.client.load_host_keys(str(known_hosts))
-        self.client.set_missing_host_key_policy(
-            paramiko.AutoAddPolicy() if allow_unknown_host else paramiko.RejectPolicy()
+class Terminal:
+    """Removed legacy Paramiko SSH client stub."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        raise RuntimeError(
+            "Legacy SSH Terminal has been removed; use node_agent.services.terminal.TerminalService (local PTY)."
         )
-        self.__known_hosts = str(known_hosts)
-
-    def start(self, hostname, port, username, password):
-        try:
-            self.client.connect(
-                hostname,
-                port,
-                username,
-                password,
-                disabled_algorithms=DISABLED_SSH_ALGORITHMS,
-            )
-            self.client.save_host_keys(self.__known_hosts)
-            self.channel = self.client.invoke_shell()
-            return self.channel
-        except Exception as e:
-            logger.error(f"SSH连接失败: {e}")
-            try:
-                self.client.close()
-            except Exception:
-                pass
-            return False
-
-
-    def terminal_close(self):
-        self.client.close()

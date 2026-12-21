@@ -51,10 +51,11 @@ class ServiceManager:
 
     async def list(self) -> list[ServiceRecord]:
         if self.backend == "systemd":
-            result = await self.runner.checked(("systemctl", "list-units", "--all", "--type=service", "--no-legend", "--no-pager"))
+            result = await self.runner.checked(("systemctl", "list-units", "--all", "--type=service", "--plain", "--no-legend", "--no-pager"))
             records: list[ServiceRecord] = []
             for line in result.stdout.splitlines():
-                fields = line.split(None, 4)
+                cleaned = line.lstrip(" ●*•")
+                fields = cleaned.split(None, 4)
                 if len(fields) < 4:
                     continue
                 name, load, active, sub = fields[:4]

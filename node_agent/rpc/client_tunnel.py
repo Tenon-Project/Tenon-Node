@@ -82,6 +82,7 @@ PROTOCOL_VERSION = 30
 REVERSE_TUNNEL_PREFACE_PREFIX = "TENON-REV-H2"
 
 _DEFAULT_CAPABILITIES: tuple[str, ...] = (
+    "pip_proxy_v1",
     "system_operation",
     "system_maintenance",
     "system_service_management",
@@ -1192,9 +1193,20 @@ class NodeGrpcTunnelClient:
     @staticmethod
     def _get_node_version() -> str:
         try:
-            return (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
+            ver = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
+            if ver:
+                return ver
         except OSError:
-            return "unknown"
+            pass
+        try:
+            from node_agent import __version__
+
+            ver = str(__version__ or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+        return "unknown"
 
     async def close(self) -> None:
         self._closing = True

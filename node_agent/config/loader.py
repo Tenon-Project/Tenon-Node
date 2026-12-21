@@ -22,6 +22,7 @@ except ModuleNotFoundError:
 _DEFAULT_SAFE_CONFIG: dict[str, Any] = {
     "execute_command": False,
     "connect_terminal": False,
+    "terminal_default_user": "",
     "download_file": True,
     "process_list": False,
     "process_kill": False,

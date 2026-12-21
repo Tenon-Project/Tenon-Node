@@ -15,7 +15,7 @@ class PushInitConfigRequest(_message.Message):
     def __init__(self, init_config: _Optional[_Union[_lifecycle_pb2.NodeInitConfig, _Mapping]] = ...) -> None: ...
 
 class TriggerAgentUpgradeRequest(_message.Message):
-    __slots__ = ("request_id", "version", "install_dir", "venv_dir", "service_name", "source_url", "source_sha256", "requirements_url", "requirements_sha256", "wheelhouse_url", "wheelhouse_sha256")
+    __slots__ = ("request_id", "version", "install_dir", "venv_dir", "service_name", "source_url", "source_sha256", "requirements_url", "requirements_sha256", "wheelhouse_url", "wheelhouse_sha256", "pip_session_token")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
     INSTALL_DIR_FIELD_NUMBER: _ClassVar[int]
@@ -27,6 +27,7 @@ class TriggerAgentUpgradeRequest(_message.Message):
     REQUIREMENTS_SHA256_FIELD_NUMBER: _ClassVar[int]
     WHEELHOUSE_URL_FIELD_NUMBER: _ClassVar[int]
     WHEELHOUSE_SHA256_FIELD_NUMBER: _ClassVar[int]
+    PIP_SESSION_TOKEN_FIELD_NUMBER: _ClassVar[int]
     request_id: str
     version: str
     install_dir: str
@@ -38,7 +39,8 @@ class TriggerAgentUpgradeRequest(_message.Message):
     requirements_sha256: str
     wheelhouse_url: str
     wheelhouse_sha256: str
-    def __init__(self, request_id: _Optional[str] = ..., version: _Optional[str] = ..., install_dir: _Optional[str] = ..., venv_dir: _Optional[str] = ..., service_name: _Optional[str] = ..., source_url: _Optional[str] = ..., source_sha256: _Optional[str] = ..., requirements_url: _Optional[str] = ..., requirements_sha256: _Optional[str] = ..., wheelhouse_url: _Optional[str] = ..., wheelhouse_sha256: _Optional[str] = ...) -> None: ...
+    pip_session_token: str
+    def __init__(self, request_id: _Optional[str] = ..., version: _Optional[str] = ..., install_dir: _Optional[str] = ..., venv_dir: _Optional[str] = ..., service_name: _Optional[str] = ..., source_url: _Optional[str] = ..., source_sha256: _Optional[str] = ..., requirements_url: _Optional[str] = ..., requirements_sha256: _Optional[str] = ..., wheelhouse_url: _Optional[str] = ..., wheelhouse_sha256: _Optional[str] = ..., pip_session_token: _Optional[str] = ...) -> None: ...
 
 class TriggerAgentUpgradeResponse(_message.Message):
     __slots__ = ("request_id", "status", "version", "error")

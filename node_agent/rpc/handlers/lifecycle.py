@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shlex
+import os
+import re
 import stat
 import subprocess
 import uuid
@@ -290,16 +291,38 @@ async def trigger_agent_upgrade(stream: Any) -> None:
             parsed["wheelhouse_sha256"],
         ])
 
-    logger.info(f"启动升级脚本: {' '.join(shlex.quote(c) for c in cmd)}")
     try:
-        subprocess.Popen(
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "TENON_PIP_")) and k != "NETRC"}
+        env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_TIMEOUT="300")
+        credentials = b""
+        server = ctx.config_getter()["server"]
+        if server.get("panel_tls_ca_file"):
+            env["PIP_CERT"] = server["panel_tls_ca_file"]
+            env["TENON_PANEL_CA"] = server["panel_tls_ca_file"]
+        if not parsed["wheelhouse_url"]:
+            host = server["server_host"]
+            if not server.get("enable_SSL") or not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
+                raise ValueError("节点在线升级需要 HTTPS 面板地址")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43}", req.pip_session_token):
+                raise ValueError("节点在线升级缺少有效的 pip 会话")
+            authority = f"[{host}]" if ":" in host else host
+            cmd.extend(["--pip-index-url", f"https://{authority}:{int(server['server_port'])}/pip/simple/"])
+            env["TENON_PIP_STDIN"] = "1"
+            credentials = f"machine {host}\nlogin pip\npassword {req.pip_session_token}\n".encode()
+        logger.info("启动节点升级脚本")
+        process = subprocess.Popen(
             cmd,
+            env=env,
+            stdin=subprocess.PIPE if credentials else subprocess.DEVNULL,
             start_new_session=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        if credentials:
+            with process.stdin as pipe:
+                pipe.write(credentials)
     except Exception as exc:
-        logger.error(f"启动升级脚本失败: {exc}")
+        logger.error(f"启动升级脚本失败: {type(exc).__name__}")
         await stream.send_message(
             node_control_pb2.TriggerAgentUpgradeResponse(
                 request_id=request_id,

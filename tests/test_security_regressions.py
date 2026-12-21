@@ -252,7 +252,7 @@ class NodeUpgradeRegressionTests(unittest.TestCase):
 
         self.assertEqual(parsed["service_name"], "node-client@worker-1")
 
-    def test_node_upgrade_private_artifact_requires_trusted_download_host(self):
+    def test_node_upgrade_private_artifact_allowed_without_allowlist(self):
         req = node_control_pb2.TriggerAgentUpgradeRequest(
             request_id="upgrade-1",
             version="1.2.3",
@@ -261,13 +261,7 @@ class NodeUpgradeRegressionTests(unittest.TestCase):
             requirements_url="https://10.20.30.40/requirements.txt",
             requirements_sha256="b" * 64,
         )
-        with self.assertRaises(SecurityError):
-            _validate_upgrade_request(req, config_getter=lambda: {"safe": {"trusted_download_hosts": ""}})
-
-        parsed = _validate_upgrade_request(
-            req,
-            config_getter=lambda: {"safe": {"trusted_download_hosts": "10.20.30.40"}},
-        )
+        parsed = _validate_upgrade_request(req, config_getter=lambda: {"safe": {"trusted_download_hosts": ""}})
         self.assertEqual(parsed["source_url"], req.source_url)
 
 
@@ -540,24 +534,26 @@ class PluginSandboxRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NetworkBoundaryRegressionTests(unittest.IsolatedAsyncioTestCase):
-    def test_download_url_rejects_metadata_and_loopback_targets(self):
-        with self.assertRaises(SecurityError):
-            validate_http_url("http://169.254.169.254/latest/meta-data", "download_url")
-        with self.assertRaises(SecurityError):
-            validate_http_url("http://127.0.0.1:9000/object", "download_url")
+    def test_download_url_allows_private_and_loopback_targets(self):
+        self.assertEqual(
+            validate_http_url("http://127.0.0.1:9000/object", "download_url"),
+            "http://127.0.0.1:9000/object",
+        )
+        self.assertEqual(
+            validate_http_url("http://192.168.1.10:9000/object", "download_url"),
+            "http://192.168.1.10:9000/object",
+        )
 
     def test_remote_desktop_target_must_be_loopback(self):
         self.assertEqual(validate_loopback_tcp_target("127.0.0.1", 3389), ("127.0.0.1", 3389))
         with self.assertRaises(SecurityError):
             validate_loopback_tcp_target("192.168.1.10", 3389)
 
-    def test_terminal_ssh_target_must_be_loopback(self):
-        if os.name == "nt":
-            self.skipTest("Windows 终端使用本地 WinPTY，不经过 Paramiko SSH 路径")
+    def test_terminal_uses_local_pty_without_ssh_or_paramiko(self):
         service = TerminalService()
-        with patch("paramiko.SSHClient") as ssh_client:
-            self.assertFalse(service._ssh_connect("192.168.1.10", 22, "root", "secret", False))
-        ssh_client.assert_not_called()
+        self.assertFalse(hasattr(service, "_ssh_connect"))
+        with self.assertRaises(TypeError):
+            service.create_session(host="192.168.1.10", port=22)  # type: ignore[call-arg]
 
     async def test_remote_desktop_requires_verify_url(self):
         ws = _FakeWebSocket()

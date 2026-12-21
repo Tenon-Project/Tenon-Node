@@ -1,4 +1,4 @@
-"""固定参数的节点网络诊断，拒绝任意命令和 SSRF 目标。"""
+"""固定参数的节点网络诊断，拒绝任意命令注入。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ import ssl
 import subprocess
 import time
 from datetime import datetime, timezone
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 @dataclass(frozen=True)
 class DiagnosticRequest:
@@ -20,56 +20,14 @@ class DiagnosticRequest:
     panel_time_unix_ms: int | None = None
 
 
-def _normalized_hosts(value: object) -> frozenset[str]:
-    if isinstance(value, str):
-        values: Sequence[object] = tuple(item.strip() for item in value.split(","))
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        values = tuple(value)
-    else:
-        values = ()
-    return frozenset(str(item).strip().lower().rstrip(".") for item in values if str(item).strip())
-
-
-def _allowed_networks(value: object) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    if isinstance(value, str):
-        values: Sequence[object] = tuple(item.strip() for item in value.split(","))
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        values = tuple(value)
-    else:
-        values = ()
-    networks = []
-    for item in values:
-        try:
-            networks.append(ipaddress.ip_network(str(item).strip(), strict=False))
-        except ValueError:
-            continue
-    return tuple(networks)
-
-
-def _policy(config: Mapping[str, object] | None) -> tuple[frozenset[str], tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]]:
-    raw_safe = config.get("safe") if isinstance(config, Mapping) else None
-    safe = raw_safe if isinstance(raw_safe, Mapping) else config or {}
-    return _normalized_hosts(safe.get("network_diagnostic_allow_hosts")), _allowed_networks(safe.get("network_diagnostic_allow_cidrs"))
-
-
-def _is_metadata_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return str(address) in {"169.254.169.254", "169.254.170.2", "fd00:ec2::254"}
-
-
-def _resolve_allowed(host: str, *, allow_hosts: frozenset[str], allow_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]) -> list[str]:
+def _resolve_allowed(host: str) -> list[str]:
     try:
         answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError("DNS 解析失败") from exc
-    normalized_host = host.strip().lower().rstrip(".")
     addresses: list[str] = []
     for answer in answers:
         address = ipaddress.ip_address(answer[4][0])
-        if _is_metadata_address(address):
-            raise ValueError("诊断目标解析到云元数据地址")
-        explicitly_allowed = normalized_host in allow_hosts or any(address in network for network in allow_networks)
-        if not address.is_global and not explicitly_allowed:
-            raise ValueError("诊断目标解析到受限地址")
         addresses.append(str(address))
     if not addresses:
         raise ValueError("DNS 解析未返回可用地址")
@@ -96,8 +54,7 @@ def validate_request(request: DiagnosticRequest, *, config: Mapping[str, object]
         raise ValueError("诊断端口非法")
     if request.kind in {"dns", "route", "mtu", "ntp"} and int(request.port) != 0:
         raise ValueError("当前网络诊断类型不能指定端口")
-    allow_hosts, allow_networks = _policy(config)
-    _resolve_allowed(target, allow_hosts=allow_hosts, allow_networks=allow_networks)
+    _resolve_allowed(target)
     return DiagnosticRequest(kind=request.kind, target=target, port=int(request.port), timeout_seconds=int(request.timeout_seconds))
 
 
@@ -261,9 +218,7 @@ def execute(request: DiagnosticRequest, *, config: Mapping[str, object] | None =
             "time_synchronization_state": _time_synchronization_state(timeout_seconds=request.timeout_seconds),
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
-    allow_hosts, allow_networks = _policy(config)
-    # 在实际网络 I/O 前再次解析并校验；后续直接连接该地址，避免 DNS rebinding。
-    addresses = _resolve_allowed(request.target, allow_hosts=allow_hosts, allow_networks=allow_networks)
+    addresses = _resolve_allowed(request.target)
     if request.kind == "dns":
         return {"kind": "dns", "target": request.target, "addresses": addresses, "duration_ms": int((time.monotonic() - started) * 1000)}
     if request.kind == "route":

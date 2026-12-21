@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from node_agent.gen.tenon_proto.tenon.options.v1 import options_pb2 as tenon_dot_options_dot_v1_dot_options__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1ctenon/node/v1/terminal.proto\x12\rtenon.node.v1\x1a\x1etenon/options/v1/options.proto\"\xa1\x01\n\x15TerminalCreateSession\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0c\n\x04host\x18\x02 \x01(\t\x12\x0c\n\x04port\x18\x03 \x01(\r\x12\x10\n\x08username\x18\x04 \x01(\t\x12\x1a\n\x12password_encrypted\x18\x05 \x01(\t\x12\x0c\n\x04\x63ols\x18\x06 \x01(\r\x12\x0c\n\x04rows\x18\x07 \x01(\r\x12\x13\n\x0b\x61llow_pivot\x18\x08 \x01(\x08\"<\n\rTerminalInput\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\x0f\n\x07\x63ommand\x18\x03 \x01(\t\":\n\x0eTerminalResize\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x63ols\x18\x02 \x01(\r\x12\x0c\n\x04rows\x18\x03 \x01(\r\"$\n\x14TerminalCloseSession\x12\x0c\n\x04uuid\x18\x01 \x01(\t\"\xfc\x01\n\x13TerminalClientFrame\x12>\n\x0e\x63reate_session\x18\x01 \x01(\x0b\x32$.tenon.node.v1.TerminalCreateSessionH\x00\x12-\n\x05input\x18\x02 \x01(\x0b\x32\x1c.tenon.node.v1.TerminalInputH\x00\x12/\n\x06resize\x18\x03 \x01(\x0b\x32\x1d.tenon.node.v1.TerminalResizeH\x00\x12<\n\rclose_session\x18\x04 \x01(\x0b\x32#.tenon.node.v1.TerminalCloseSessionH\x00\x42\x07\n\x05\x66rame\"5\n\x16TerminalSessionCreated\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0c\n\x04uuid\x18\x02 \x01(\t\"<\n\x0eTerminalOutput\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\x0e\n\x06output\x18\x03 \x01(\t\"4\n\x13TerminalLoginFailed\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"0\n\x12TerminalNotEnabled\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0b\n\x03msg\x18\x02 \x01(\t\"5\n\x15TerminalSessionClosed\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"\xc7\x02\n\x13TerminalServerFrame\x12@\n\x0fsession_created\x18\x01 \x01(\x0b\x32%.tenon.node.v1.TerminalSessionCreatedH\x00\x12/\n\x06output\x18\x02 \x01(\x0b\x32\x1d.tenon.node.v1.TerminalOutputH\x00\x12:\n\x0clogin_failed\x18\x03 \x01(\x0b\x32\".tenon.node.v1.TerminalLoginFailedH\x00\x12\x38\n\x0bnot_enabled\x18\x04 \x01(\x0b\x32!.tenon.node.v1.TerminalNotEnabledH\x00\x12>\n\x0esession_closed\x18\x05 \x01(\x0b\x32$.tenon.node.v1.TerminalSessionClosedH\x00\x42\x07\n\x05\x66rame2\xad\x01\n\x0fTerminalService\x12\x99\x01\n\x0bOpenSession\x12\".tenon.node.v1.TerminalClientFrame\x1a\".tenon.node.v1.TerminalServerFrame\">\xca\xf3\x18:\x08\x01\x12\x15node.terminal.connect\x1a\x10\x63onnect_terminal*\rnode.terminal(\x01\x30\x01\x42\x33Z1tenon/gateway/pkg/tenonproto/tenon/node/v1;nodev1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1ctenon/node/v1/terminal.proto\x12\rtenon.node.v1\x1a\x1etenon/options/v1/options.proto\"\xb9\x01\n\x15TerminalCreateSession\x12\r\n\x05index\x18\x01 \x01(\t\x12\x10\n\x08username\x18\x04 \x01(\t\x12\x0c\n\x04\x63ols\x18\x06 \x01(\r\x12\x0c\n\x04rows\x18\x07 \x01(\r\x12\x0f\n\x07os_user\x18\t \x01(\t\x12\r\n\x05shell\x18\n \x01(\tJ\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x05\x10\x06J\x04\x08\x08\x10\tR\x04hostR\x04portR\x12password_encryptedR\x0b\x61llow_pivot\"<\n\rTerminalInput\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\x0f\n\x07\x63ommand\x18\x03 \x01(\t\":\n\x0eTerminalResize\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x63ols\x18\x02 \x01(\r\x12\x0c\n\x04rows\x18\x03 \x01(\r\"$\n\x14TerminalCloseSession\x12\x0c\n\x04uuid\x18\x01 \x01(\t\"\xfc\x01\n\x13TerminalClientFrame\x12>\n\x0e\x63reate_session\x18\x01 \x01(\x0b\x32$.tenon.node.v1.TerminalCreateSessionH\x00\x12-\n\x05input\x18\x02 \x01(\x0b\x32\x1c.tenon.node.v1.TerminalInputH\x00\x12/\n\x06resize\x18\x03 \x01(\x0b\x32\x1d.tenon.node.v1.TerminalResizeH\x00\x12<\n\rclose_session\x18\x04 \x01(\x0b\x32#.tenon.node.v1.TerminalCloseSessionH\x00\x42\x07\n\x05\x66rame\"5\n\x16TerminalSessionCreated\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0c\n\x04uuid\x18\x02 \x01(\t\"<\n\x0eTerminalOutput\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\x0e\n\x06output\x18\x03 \x01(\t\"4\n\x13TerminalLoginFailed\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"0\n\x12TerminalNotEnabled\x12\r\n\x05index\x18\x01 \x01(\t\x12\x0b\n\x03msg\x18\x02 \x01(\t\"5\n\x15TerminalSessionClosed\x12\x0c\n\x04uuid\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"\xc7\x02\n\x13TerminalServerFrame\x12@\n\x0fsession_created\x18\x01 \x01(\x0b\x32%.tenon.node.v1.TerminalSessionCreatedH\x00\x12/\n\x06output\x18\x02 \x01(\x0b\x32\x1d.tenon.node.v1.TerminalOutputH\x00\x12:\n\x0clogin_failed\x18\x03 \x01(\x0b\x32\".tenon.node.v1.TerminalLoginFailedH\x00\x12\x38\n\x0bnot_enabled\x18\x04 \x01(\x0b\x32!.tenon.node.v1.TerminalNotEnabledH\x00\x12>\n\x0esession_closed\x18\x05 \x01(\x0b\x32$.tenon.node.v1.TerminalSessionClosedH\x00\x42\x07\n\x05\x66rame2\xad\x01\n\x0fTerminalService\x12\x99\x01\n\x0bOpenSession\x12\".tenon.node.v1.TerminalClientFrame\x1a\".tenon.node.v1.TerminalServerFrame\">\xca\xf3\x18:\x08\x01\x12\x15node.terminal.connect\x1a\x10\x63onnect_terminal*\rnode.terminal(\x01\x30\x01\x42\x33Z1tenon/gateway/pkg/tenonproto/tenon/node/v1;nodev1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -36,27 +36,27 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_TERMINALSERVICE'].methods_by_name['OpenSession']._loaded_options = None
   _globals['_TERMINALSERVICE'].methods_by_name['OpenSession']._serialized_options = b'\312\363\030:\010\001\022\025node.terminal.connect\032\020connect_terminal*\rnode.terminal'
   _globals['_TERMINALCREATESESSION']._serialized_start=80
-  _globals['_TERMINALCREATESESSION']._serialized_end=241
-  _globals['_TERMINALINPUT']._serialized_start=243
-  _globals['_TERMINALINPUT']._serialized_end=303
-  _globals['_TERMINALRESIZE']._serialized_start=305
-  _globals['_TERMINALRESIZE']._serialized_end=363
-  _globals['_TERMINALCLOSESESSION']._serialized_start=365
-  _globals['_TERMINALCLOSESESSION']._serialized_end=401
-  _globals['_TERMINALCLIENTFRAME']._serialized_start=404
-  _globals['_TERMINALCLIENTFRAME']._serialized_end=656
-  _globals['_TERMINALSESSIONCREATED']._serialized_start=658
-  _globals['_TERMINALSESSIONCREATED']._serialized_end=711
-  _globals['_TERMINALOUTPUT']._serialized_start=713
-  _globals['_TERMINALOUTPUT']._serialized_end=773
-  _globals['_TERMINALLOGINFAILED']._serialized_start=775
-  _globals['_TERMINALLOGINFAILED']._serialized_end=827
-  _globals['_TERMINALNOTENABLED']._serialized_start=829
-  _globals['_TERMINALNOTENABLED']._serialized_end=877
-  _globals['_TERMINALSESSIONCLOSED']._serialized_start=879
-  _globals['_TERMINALSESSIONCLOSED']._serialized_end=932
-  _globals['_TERMINALSERVERFRAME']._serialized_start=935
-  _globals['_TERMINALSERVERFRAME']._serialized_end=1262
-  _globals['_TERMINALSERVICE']._serialized_start=1265
-  _globals['_TERMINALSERVICE']._serialized_end=1438
+  _globals['_TERMINALCREATESESSION']._serialized_end=265
+  _globals['_TERMINALINPUT']._serialized_start=267
+  _globals['_TERMINALINPUT']._serialized_end=327
+  _globals['_TERMINALRESIZE']._serialized_start=329
+  _globals['_TERMINALRESIZE']._serialized_end=387
+  _globals['_TERMINALCLOSESESSION']._serialized_start=389
+  _globals['_TERMINALCLOSESESSION']._serialized_end=425
+  _globals['_TERMINALCLIENTFRAME']._serialized_start=428
+  _globals['_TERMINALCLIENTFRAME']._serialized_end=680
+  _globals['_TERMINALSESSIONCREATED']._serialized_start=682
+  _globals['_TERMINALSESSIONCREATED']._serialized_end=735
+  _globals['_TERMINALOUTPUT']._serialized_start=737
+  _globals['_TERMINALOUTPUT']._serialized_end=797
+  _globals['_TERMINALLOGINFAILED']._serialized_start=799
+  _globals['_TERMINALLOGINFAILED']._serialized_end=851
+  _globals['_TERMINALNOTENABLED']._serialized_start=853
+  _globals['_TERMINALNOTENABLED']._serialized_end=901
+  _globals['_TERMINALSESSIONCLOSED']._serialized_start=903
+  _globals['_TERMINALSESSIONCLOSED']._serialized_end=956
+  _globals['_TERMINALSERVERFRAME']._serialized_start=959
+  _globals['_TERMINALSERVERFRAME']._serialized_end=1286
+  _globals['_TERMINALSERVICE']._serialized_start=1289
+  _globals['_TERMINALSERVICE']._serialized_end=1462
 # @@protoc_insertion_point(module_scope)

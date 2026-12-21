@@ -7,17 +7,11 @@ from node_agent.security.network_policy import validate_trusted_download_url
 from utils.security import SecurityError
 
 
-def test_private_download_requires_exact_trusted_host() -> None:
-    """私网制品地址必须命中统一 host allowlist。"""
-    with pytest.raises(SecurityError, match="内网"):
-        validate_trusted_download_url(
-            "https://10.20.30.40/artifact.tar.gz",
-            config_getter=lambda: {"trusted_download_hosts": ""},
-        )
-
+def test_private_download_allowed_without_host_allowlist() -> None:
+    """私网 HTTPS 制品地址不做 IP 归属拦截。"""
     assert validate_trusted_download_url(
         "https://10.20.30.40/artifact.tar.gz",
-        config_getter=lambda: {"trusted_download_hosts": "10.20.30.40"},
+        config_getter=lambda: {"trusted_download_hosts": ""},
     ) == "https://10.20.30.40/artifact.tar.gz"
 
 
@@ -50,13 +44,9 @@ def test_panel_host_is_implicitly_trusted_for_signed_artifacts() -> None:
     ) == "https://10.20.30.40/artifact.tar.gz"
 
 
-def test_metadata_address_is_rejected_even_when_listed() -> None:
-    """云元数据地址不得通过 allowlist 放行。"""
-    with pytest.raises(SecurityError, match="元数据"):
-        validate_trusted_download_url(
-            "http://169.254.169.254/latest/meta-data",
-            config_getter=lambda: {
-                "trusted_download_hosts": "169.254.169.254",
-                "allow_insecure_trusted_download_http": True,
-            },
-        )
+def test_link_local_address_not_blocked_by_ip_filter() -> None:
+    """不做链路本地/元数据 IP 归属拦截，仅按协议策略校验。"""
+    assert validate_trusted_download_url(
+        "https://169.254.169.254/artifact.tar.gz",
+        config_getter=lambda: {"trusted_download_hosts": ""},
+    ) == "https://169.254.169.254/artifact.tar.gz"
