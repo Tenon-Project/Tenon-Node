@@ -172,6 +172,27 @@ _write_state() {
   mv -f "$temp_file" "$STATE_FILE" 2>/dev/null || rm -f "$temp_file"
 }
 
+# 仅同步发行包管理的源码路径；节点运行时状态和历史备份不属于发行包。
+replace_source_tree() {
+  local source_root="$1" install_root="$2" entry
+  for entry in node_agent utils scripts; do
+    [[ -d "$source_root/$entry" ]] || continue
+    if command -v rsync >/dev/null 2>&1; then
+      mkdir -p "$install_root/$entry"
+      rsync -a --delete "$source_root/$entry/" "$install_root/$entry/" || return 1
+    else
+      rm -rf -- "$install_root/$entry" || return 1
+      cp -a "$source_root/$entry" "$install_root/$entry" || return 1
+    fi
+    find "$install_root/$entry" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find "$install_root/$entry" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+  done
+  for entry in main.py VERSION requirements.txt; do
+    [[ -f "$source_root/$entry" ]] || continue
+    cp -a "$source_root/$entry" "$install_root/$entry" || return 1
+  done
+}
+
 # ---- 主流程 ----
 main() {
   log "升级开始: $INSTALL_DIR"
@@ -259,54 +280,11 @@ main() {
     }
   fi
 
-  # 7. 原子替换安装目录（保留 venv / data / config.toml / logs / panel-ca.pem，只替换源码文件）
+  # 7. 仅替换源码文件，保留运行时目录及配置。
   log "替换源码文件"
-  local preserve_dir="${tmp_dir}/preserved"
-  mkdir -p "$preserve_dir"
-  if [[ -d "${INSTALL_DIR}/venv" ]]; then
-    cp -a "${INSTALL_DIR}/venv" "${preserve_dir}/venv"
-  fi
-  if [[ -d "${INSTALL_DIR}/data" ]]; then
-    cp -a "${INSTALL_DIR}/data" "${preserve_dir}/data"
-  fi
+  replace_source_tree "$content_root" "$INSTALL_DIR" || die "替换源码文件失败，已保留升级备份"
   if [[ -f "${INSTALL_DIR}/config.toml" ]]; then
-    cp -a "${INSTALL_DIR}/config.toml" "${preserve_dir}/config.toml"
-  fi
-  if [[ -f "${INSTALL_DIR}/panel-ca.pem" ]]; then
-    cp -a "${INSTALL_DIR}/panel-ca.pem" "${preserve_dir}/panel-ca.pem"
-  fi
-  # 用新源码替换安装目录（无 rsync 时先清除旧源码目录与 __pycache__，避免旧 .pyc 字节码 mtime 覆盖新源码）
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete \
-      --exclude 'venv' \
-      --exclude 'data' \
-      --exclude 'config.toml' \
-      --exclude 'logs' \
-      --exclude 'panel-ca.pem' \
-      "$content_root/" "$INSTALL_DIR/"
-  else
-    rm -rf "${INSTALL_DIR}/node_agent" "${INSTALL_DIR}/utils" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/preserved"
-    cp -a "$content_root/." "$INSTALL_DIR/"
-  fi
-  # 清理所有旧/夹带的 Python 字节码缓存（排除 venv），确保重启后严格加载新源码
-  find "$INSTALL_DIR" -path "${INSTALL_DIR}/venv" -prune -o -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-  find "$INSTALL_DIR" -path "${INSTALL_DIR}/venv" -prune -o -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
-
-  # 恢复保留项
-  if [[ -d "${preserve_dir}/venv" ]]; then
-    rm -rf "${INSTALL_DIR}/venv"
-    cp -a "${preserve_dir}/venv" "${INSTALL_DIR}/venv"
-  fi
-  if [[ -d "${preserve_dir}/data" ]]; then
-    rm -rf "${INSTALL_DIR}/data"
-    cp -a "${preserve_dir}/data" "${INSTALL_DIR}/data"
-  fi
-  if [[ -f "${preserve_dir}/config.toml" ]]; then
-    cp -a "${preserve_dir}/config.toml" "${INSTALL_DIR}/config.toml"
     chmod 0600 "${INSTALL_DIR}/config.toml"
-  fi
-  if [[ -f "${preserve_dir}/panel-ca.pem" ]]; then
-    cp -a "${preserve_dir}/panel-ca.pem" "${INSTALL_DIR}/panel-ca.pem"
   fi
   if [[ -d "${INSTALL_DIR}/data/pki" ]]; then
     chmod 0700 "${INSTALL_DIR}/data/pki"
