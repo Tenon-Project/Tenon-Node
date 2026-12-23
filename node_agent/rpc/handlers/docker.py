@@ -101,6 +101,10 @@ def _map_container_create(req: docker_pb2.DockerContainerCreateRequest, base: di
     if req.HasField("options"):
         opts = json_fallback_to_obj(req.options, {})
         if isinstance(opts, dict):
+            # Keep JsonFallback's decoded (prefer exact JSON bytes) options.
+            # MessageToDict's Struct view can otherwise override them later
+            # with lossy doubles in the Docker service's option merge.
+            base["options"] = opts
             for k, v in opts.items():
                 if k not in base:
                     base[k] = v

@@ -9,7 +9,9 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -18,6 +20,8 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Callable, Protocol, Iterator, Sequence
 
@@ -80,6 +84,22 @@ _DOCKER_AUTH_CONFIG_PATH = _docker_auth_config_path()
 _REGISTRY_SYNC_STATE_FILE = "registry_sync_state.json"
 _COMPOSE_BASE_DIR = Path("data/docker_compose")
 _COMPOSE_READ_OPERATIONS = {"list", "ps", "logs", "config"}
+_COMPOSE_STATUS_COUNT_RE = re.compile(r"([A-Za-z_-]+)\((\d+)\)")
+_COMPOSE_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_MAX_COMPOSE_CONTENT_BYTES = 512 * 1024
+_DOCKER_INT64_MAX = (1 << 63) - 1
+_STRUCT_SAFE_INTEGER_MAX = (1 << 53) - 1
+_DOCKER_MEMORY_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+_MEMORY_TEXT = re.compile(r"([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)([bBkKmMgG]?[bB]?)\Z")
+
+
+@dataclass(frozen=True)
+class _ComposeTarget:
+    project: str
+    working_dir: Path
+    compose_file: Path
+    config_files: tuple[Path, ...]
+    managed: bool
 #: 仍占用运行资源、可以采集 stats 的容器状态。paused 仍持有 CPU/内存配额，
 #: 与面板的资源占用口径保持一致。
 _STATS_SAMPLE_STATUSES = frozenset({"running", "paused"})
@@ -1280,35 +1300,42 @@ class DockerService:
         if operation == "save":
             return self._compose_save(payload)
 
-        project_dir = self._compose_project_dir(self._required(payload, "project", "project_name", "name"), create=False)
-        compose_file = project_dir / "compose.yml"
-        if not compose_file.exists():
-            raise ValueError("Compose项目不存在")
+        project_name = self._required(payload, "project", "project_name", "name")
+        target = self._resolve_compose_target(project_name)
+        cmd_kwargs: dict[str, Any] = (
+            {}
+            if target.managed
+            else {"project": target.project, "config_files": target.config_files}
+        )
 
         if operation == "ps":
-            return self._compose_command(project_dir, ["ps", "--format", "json"], json_lines=True)
+            return self._compose_command(target.working_dir, ["ps", "--format", "json"], json_lines=True, **cmd_kwargs)
         if operation == "logs":
             command = ["logs", "--no-color", "--tail", str(self._coerce_int(payload.get("tail"), 200, 1, 5000))]
             service = payload.get("service")
             if service:
                 command.append(str(service))
-            return self._compose_command(project_dir, command)
+            return self._compose_command(target.working_dir, command, **cmd_kwargs)
         if operation == "config":
             return {
-                "project": project_dir.name,
-                "content": compose_file.read_text(encoding="utf-8"),
-                "rendered": self._compose_command(project_dir, ["config"]).get("stdout", ""),
+                "project": target.project,
+                "managed": target.managed,
+                "path": str(target.compose_file),
+                "config_files": [str(p) for p in target.config_files],
+                "working_dir": str(target.working_dir),
+                "content": target.compose_file.read_text(encoding="utf-8", errors="replace"),
+                "rendered": self._compose_command(target.working_dir, ["config"], **cmd_kwargs).get("stdout", ""),
             }
         if operation == "up":
             command = ["up", "-d"]
             if self._coerce_bool(payload.get("build"), False):
                 command.append("--build")
-            return self._compose_command(project_dir, command)
+            return self._compose_command(target.working_dir, command, **cmd_kwargs)
         if operation == "down":
             command = ["down"]
             if self._coerce_bool(payload.get("volumes"), False):
                 command.append("--volumes")
-            return self._compose_command(project_dir, command)
+            return self._compose_command(target.working_dir, command, **cmd_kwargs)
         if operation in {"start", "stop", "restart", "pull", "build", "rm"}:
             command = [operation]
             if operation == "rm":
@@ -1316,31 +1343,372 @@ class DockerService:
             service = payload.get("service")
             if service:
                 command.append(str(service))
-            return self._compose_command(project_dir, command)
+            return self._compose_command(target.working_dir, command, **cmd_kwargs)
         if operation == "delete":
+            if not target.managed:
+                raise ValueError("仅支持删除面板托管的Compose项目")
             if self._coerce_bool(payload.get("down"), False):
-                self._compose_command(project_dir, ["down", "--remove-orphans"])
-            shutil.rmtree(project_dir)
-            return {"project": project_dir.name, "deleted": True}
+                self._compose_command(target.working_dir, ["down", "--remove-orphans"])
+            shutil.rmtree(target.working_dir)
+            return {"project": target.project, "deleted": True}
         raise ValueError("不支持的Docker Compose操作")
+
+    @staticmethod
+    def _validate_compose_project_name(project: object, *, strict_managed: bool = False) -> str:
+        name = str(project or "").strip()
+        if not name or "\x00" in name or "/" in name or "\\" in name or ".." in name:
+            raise ValueError("Compose项目名非法")
+        if strict_managed:
+            if not name.replace("-", "").replace("_", "").isalnum():
+                raise ValueError("Compose项目名只能包含字母、数字、下划线和短横线")
+            return name
+        if not _COMPOSE_PROJECT_NAME_RE.fullmatch(name):
+            raise ValueError("Compose项目名格式非法")
+        return name
+
+    @staticmethod
+    def _split_compose_config_paths(raw: object) -> list[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, (list, tuple)):
+            parts = [str(item).strip() for item in raw]
+        else:
+            parts = [part.strip() for part in str(raw).split(",")]
+        return [part for part in parts if part]
+
+    @classmethod
+    def _validate_host_compose_file(cls, raw_path: str) -> Path:
+        if not raw_path or "\x00" in raw_path:
+            raise ValueError("Compose配置文件路径非法")
+        candidate = Path(raw_path)
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            raise ValueError(f"Compose配置文件路径非法: {raw_path}")
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Compose配置文件不存在: {raw_path}")
+        return resolved
+
+    @classmethod
+    def _existing_host_compose_files(cls, raw: object) -> list[Path]:
+        files: list[Path] = []
+        seen: set[Path] = set()
+        for raw_path in cls._split_compose_config_paths(raw):
+            try:
+                resolved = cls._validate_host_compose_file(raw_path)
+            except (ValueError, OSError):
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(resolved)
+        return files
+
+    @staticmethod
+    def _existing_host_working_dir(raw: object) -> Path | None:
+        text = str(raw or "").strip()
+        if not text or "\x00" in text:
+            return None
+        candidate = Path(text)
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            return None
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        return resolved if resolved.is_dir() else None
+
+    @staticmethod
+    def _parse_compose_status_counts(status: str) -> tuple[int, int]:
+        total = 0
+        running = 0
+        for state, count_str in _COMPOSE_STATUS_COUNT_RE.findall(str(status or "")):
+            count = int(count_str)
+            total += count
+            if state.lower() == "running":
+                running += count
+        return total, running
+
+    @staticmethod
+    def _format_compose_status(container_count: int, running_count: int) -> str:
+        if running_count > 0 and running_count == container_count:
+            return f"running({running_count})"
+        if running_count > 0:
+            return f"running({running_count}), exited({container_count - running_count})"
+        if container_count > 0:
+            return f"exited({container_count})"
+        return "stopped"
+
+    @staticmethod
+    def _safe_read_compose_file(path: Path | None) -> tuple[str, int]:
+        if path is None:
+            return "", 0
+        try:
+            st = path.stat()
+            mtime = int(st.st_mtime)
+            if st.st_size > _MAX_COMPOSE_CONTENT_BYTES:
+                return "", mtime
+            return path.read_text(encoding="utf-8", errors="replace"), mtime
+        except OSError:
+            return "", 0
+
+    def _compose_ls_projects(self) -> dict[str, dict[str, Any]]:
+        """通过 `docker compose ls --all --format json` 发现宿主机上的全部 Compose 项目。"""
+        if not shutil.which("docker"):
+            return {}
+        try:
+            result = subprocess.run(
+                ["docker", "compose", "ls", "--all", "--format", "json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+        except Exception as exc:
+            logger.warning(f"执行 docker compose ls 失败: {exc}")
+            return {}
+        if result.returncode != 0 or not result.stdout.strip():
+            return {}
+        try:
+            entries = self._parse_json_lines(result.stdout)
+        except Exception as exc:
+            logger.warning(f"解析 docker compose ls 输出失败: {exc}")
+            return {}
+        discovered: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("Name") or entry.get("name") or "").strip()
+            if not name:
+                continue
+            raw_cfg = entry.get("ConfigFiles") if "ConfigFiles" in entry else entry.get("config_files")
+            raw_paths = self._split_compose_config_paths(raw_cfg)
+            existing_files = self._existing_host_compose_files(raw_paths)
+            working_dir = str(existing_files[0].parent) if existing_files else (
+                str(Path(raw_paths[0]).parent) if raw_paths and Path(raw_paths[0]).is_absolute() else ""
+            )
+            discovered[name] = {
+                "project": name,
+                "status": str(entry.get("Status") or entry.get("status") or "").strip(),
+                "raw_config_files": raw_paths,
+                "config_files": [str(p) for p in existing_files] or raw_paths,
+                "working_dir": working_dir,
+            }
+        return discovered
+
+    def _compose_label_projects(self) -> dict[str, dict[str, Any]]:
+        """通过容器标签 com.docker.compose.* 兜底发现宿主机 Compose 项目与容器状态。"""
+        try:
+            containers = self._docker_client().containers.list(all=True)
+        except Exception as exc:
+            logger.debug(f"通过容器标签发现 Compose 项目失败（忽略）: {exc}")
+            return {}
+        discovered: dict[str, dict[str, Any]] = {}
+        for container in containers:
+            labels = getattr(container, "labels", None)
+            if not isinstance(labels, dict):
+                continue
+            project = str(labels.get("com.docker.compose.project") or "").strip()
+            if not project:
+                continue
+            info = discovered.get(project)
+            if info is None:
+                info = {
+                    "project": project,
+                    "raw_config_files": [],
+                    "config_files": [],
+                    "working_dir": "",
+                    "containers": [],
+                }
+                discovered[project] = info
+            raw_cfg = labels.get("com.docker.compose.project.config_files")
+            if raw_cfg and not info["raw_config_files"]:
+                raw_paths = self._split_compose_config_paths(raw_cfg)
+                existing_files = self._existing_host_compose_files(raw_paths)
+                info["raw_config_files"] = raw_paths
+                info["config_files"] = [str(p) for p in existing_files] or raw_paths
+            raw_workdir = str(labels.get("com.docker.compose.project.working_dir") or "").strip()
+            if raw_workdir and not info["working_dir"]:
+                info["working_dir"] = raw_workdir
+            attrs = getattr(container, "attrs", None)
+            config_image = attrs.get("Config", {}).get("Image", "") if isinstance(attrs, dict) else ""
+            image_obj = getattr(container, "image", None)
+            image_tags = getattr(image_obj, "tags", None) if image_obj is not None else None
+            image_name = image_tags[0] if image_tags else config_image
+            state = str(getattr(container, "status", "") or "").lower()
+            info["containers"].append({
+                "ID": str(getattr(container, "short_id", "") or ""),
+                "Name": str(getattr(container, "name", "") or ""),
+                "Service": str(labels.get("com.docker.compose.service") or ""),
+                "State": state,
+                "Status": state,
+                "Image": str(image_name or ""),
+            })
+        return discovered
+
+    def _resolve_compose_target(self, project: str) -> _ComposeTarget:
+        name = self._validate_compose_project_name(project, strict_managed=False)
+        # 1. 优先匹配面板托管目录 data/docker_compose/<project>/compose.yml
+        try:
+            managed_name = self._validate_compose_project_name(name, strict_managed=True)
+            project_dir = self._compose_project_dir(managed_name, create=False)
+            compose_file = project_dir / "compose.yml"
+            if compose_file.is_file():
+                return _ComposeTarget(
+                    project=project_dir.name,
+                    working_dir=project_dir,
+                    compose_file=compose_file,
+                    config_files=(compose_file,),
+                    managed=True,
+                )
+        except ValueError:
+            pass
+
+        # 2. 回退查询宿主机发现的外部 Compose 项目（docker compose ls + 容器标签）
+        ls_projects = self._compose_ls_projects()
+        label_projects = self._compose_label_projects()
+        ls_entry = ls_projects.get(name)
+        label_entry = label_projects.get(name)
+        if ls_entry is None and label_entry is None:
+            raise ValueError("Compose项目不存在")
+
+        raw_paths: list[str] = []
+        if ls_entry and ls_entry.get("raw_config_files"):
+            raw_paths = list(ls_entry["raw_config_files"])
+        elif label_entry and label_entry.get("raw_config_files"):
+            raw_paths = list(label_entry["raw_config_files"])
+
+        if not raw_paths:
+            raise ValueError("Compose项目缺少可用的配置文件路径")
+
+        validated_files: list[Path] = []
+        for raw_path in raw_paths:
+            resolved = self._validate_host_compose_file(raw_path)
+            if resolved not in validated_files:
+                validated_files.append(resolved)
+
+        raw_workdir = ""
+        if label_entry and label_entry.get("working_dir"):
+            raw_workdir = str(label_entry["working_dir"])
+        elif ls_entry and ls_entry.get("working_dir"):
+            raw_workdir = str(ls_entry["working_dir"])
+        working_dir = self._existing_host_working_dir(raw_workdir) or validated_files[0].parent
+
+        return _ComposeTarget(
+            project=name,
+            working_dir=working_dir,
+            compose_file=validated_files[0],
+            config_files=tuple(validated_files),
+            managed=False,
+        )
 
     def _compose_list(self):
         _COMPOSE_BASE_DIR.mkdir(parents=True, exist_ok=True)
-        projects = []
-        for compose_file in _COMPOSE_BASE_DIR.glob("*/compose.yml"):
+        projects_by_name: dict[str, dict[str, Any]] = {}
+
+        # 1. 扫描面板托管的 Compose 项目
+        for compose_file in sorted(_COMPOSE_BASE_DIR.glob("*/compose.yml")):
             project_dir = compose_file.parent
-            item = {
+            resolved_file = compose_file.resolve()
+            resolved_dir = project_dir.resolve()
+            item: dict[str, Any] = {
                 "project": project_dir.name,
+                "managed": True,
                 "path": str(compose_file),
+                "config_files": [str(resolved_file)],
+                "working_dir": str(resolved_dir),
                 "updated_at": int(compose_file.stat().st_mtime),
-                "content": compose_file.read_text(encoding="utf-8"),
+                "content": compose_file.read_text(encoding="utf-8", errors="replace"),
             }
             ps_result = self._compose_command(project_dir, ["ps", "--format", "json"], json_lines=True, check=False)
-            item["containers"] = ps_result.get("data") or []
-            item["container_count"] = len(item["containers"])
-            item["running_count"] = len([c for c in item["containers"] if str(c.get("State", "")).lower() == "running"])
-            projects.append(item)
-        return projects
+            containers = ps_result.get("data") or []
+            item["containers"] = containers
+            item["container_count"] = len(containers)
+            item["running_count"] = len([c for c in containers if str(c.get("State", "")).lower() == "running"])
+            item["status"] = self._format_compose_status(item["container_count"], item["running_count"])
+            projects_by_name[project_dir.name] = item
+
+        # 2. 合并 docker compose ls --all --format json 发现的宿主机项目
+        ls_projects = self._compose_ls_projects()
+        for name, ls_info in ls_projects.items():
+            status = str(ls_info.get("status") or "")
+            config_files = list(ls_info.get("config_files") or [])
+            working_dir = str(ls_info.get("working_dir") or "")
+            existing = projects_by_name.get(name)
+            if existing is not None:
+                if status:
+                    existing["status"] = status
+                if not existing.get("config_files") and config_files:
+                    existing["config_files"] = config_files
+                if not existing.get("working_dir") and working_dir:
+                    existing["working_dir"] = working_dir
+                if existing["container_count"] == 0 and status:
+                    total, running = self._parse_compose_status_counts(status)
+                    existing["container_count"] = total
+                    existing["running_count"] = running
+                continue
+            existing_files = self._existing_host_compose_files(ls_info.get("raw_config_files"))
+            primary_file = existing_files[0] if existing_files else None
+            content, updated_at = self._safe_read_compose_file(primary_file)
+            total, running = self._parse_compose_status_counts(status)
+            projects_by_name[name] = {
+                "project": name,
+                "managed": False,
+                "path": str(primary_file) if primary_file else (config_files[0] if config_files else ""),
+                "config_files": config_files,
+                "working_dir": working_dir,
+                "status": status or self._format_compose_status(total, running),
+                "updated_at": updated_at,
+                "content": content,
+                "containers": [],
+                "container_count": total,
+                "running_count": running,
+            }
+
+        # 3. 合并容器标签 com.docker.compose.*（补齐 ls 遗漏的已停止/外部项目及容器列表）
+        label_projects = self._compose_label_projects()
+        for name, label_info in label_projects.items():
+            containers = list(label_info.get("containers") or [])
+            container_count = len(containers)
+            running_count = len([c for c in containers if str(c.get("State", "")).lower() == "running"])
+            config_files = list(label_info.get("config_files") or [])
+            working_dir = str(label_info.get("working_dir") or "")
+            existing = projects_by_name.get(name)
+            if existing is not None:
+                if not existing.get("containers") and containers:
+                    existing["containers"] = containers
+                    existing["container_count"] = container_count
+                    existing["running_count"] = running_count
+                if not existing.get("config_files") and config_files:
+                    existing["config_files"] = config_files
+                if not existing.get("path") and config_files:
+                    existing["path"] = config_files[0]
+                if not existing.get("working_dir") and working_dir:
+                    existing["working_dir"] = working_dir
+                if not existing.get("status"):
+                    existing["status"] = self._format_compose_status(
+                        existing["container_count"], existing["running_count"],
+                    )
+                continue
+            existing_files = self._existing_host_compose_files(label_info.get("raw_config_files"))
+            primary_file = existing_files[0] if existing_files else None
+            content, updated_at = self._safe_read_compose_file(primary_file)
+            projects_by_name[name] = {
+                "project": name,
+                "managed": False,
+                "path": str(primary_file) if primary_file else (config_files[0] if config_files else ""),
+                "config_files": config_files,
+                "working_dir": working_dir or (str(primary_file.parent) if primary_file else ""),
+                "status": self._format_compose_status(container_count, running_count),
+                "updated_at": updated_at,
+                "content": content,
+                "containers": containers,
+                "container_count": container_count,
+                "running_count": running_count,
+            }
+
+        return sorted(
+            projects_by_name.values(),
+            key=lambda item: (not bool(item.get("managed")), str(item.get("project") or "")),
+        )
 
     def _compose_save(self, payload: dict):
         if yaml is None:
@@ -1384,9 +1752,7 @@ class DockerService:
                 self._validate_image_registry(str(image))
 
     def _compose_project_dir(self, project: str, create: bool = False) -> Path:
-        project = str(project or "").strip()
-        if not project.replace("-", "").replace("_", "").isalnum():
-            raise ValueError("Compose项目名只能包含字母、数字、下划线和短横线")
+        project = self._validate_compose_project_name(project, strict_managed=True)
         base = _COMPOSE_BASE_DIR.resolve()
         project_dir = (base / project).resolve()
         if base != project_dir and base not in project_dir.parents:
@@ -1395,11 +1761,26 @@ class DockerService:
             project_dir.mkdir(parents=True, exist_ok=True)
         return project_dir
 
-    def _compose_command(self, project_dir: Path, command: list[str], json_lines: bool = False, check: bool = True):
+    def _compose_command(
+        self,
+        project_dir: Path,
+        command: list[str],
+        json_lines: bool = False,
+        check: bool = True,
+        *,
+        project: str | None = None,
+        config_files: Sequence[Path] | None = None,
+    ):
         if not shutil.which("docker"):
             raise RuntimeError("当前系统未安装docker命令")
+        cmd = ["docker", "compose"]
+        if project:
+            cmd.extend(["-p", project])
+        for cfg in config_files or ():
+            cmd.extend(["-f", str(cfg)])
+        cmd.extend(command)
         result = subprocess.run(
-            ["docker", "compose", *command],
+            cmd,
             cwd=str(project_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1410,7 +1791,7 @@ class DockerService:
         if json_lines and result.stdout.strip():
             data = self._parse_json_lines(result.stdout)
         output = {
-            "command": ["docker", "compose", *command],
+            "command": cmd,
             "exit_code": result.returncode,
             "stdout": result.stdout,
             "stderr": result.stderr,
@@ -1486,11 +1867,22 @@ class DockerService:
         kwargs = {"image": image}
         options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
         merged: dict[str, Any] = {}
+        resource_keys = {"memory", "mem_limit", "cpu_limit", "nano_cpus", "cpu_shares", "pids_limit"}
+        for key in resource_keys:
+            if key in payload and payload[key] is not None and key in options:
+                if (options[key] is None
+                        or self._docker_create_resource_value(key, payload[key])
+                        != self._docker_create_resource_value(key, options[key])):
+                    raise ValueError(f"{key} conflicts with an explicit Docker resource value")
         for key in allowed_keys:
             if key in payload:
                 merged[key] = payload[key]
             if key in options:
                 merged[key] = options[key]
+        for first, second in (("memory", "mem_limit"), ("cpu_limit", "nano_cpus")):
+            if merged.get(first) is not None and merged.get(second) is not None:
+                if self._docker_create_resource_value(first, merged[first]) != self._docker_create_resource_value(second, merged[second]):
+                    raise ValueError(f"{first} conflicts with {second}")
         for key, value in merged.items():
             if value is None:
                 continue
@@ -1522,6 +1914,7 @@ class DockerService:
             volumes = self._mounts_to_volumes(merged["mounts"], payload)
             if volumes:
                 kwargs["volumes"] = self._merge_volumes(kwargs.get("volumes"), volumes)
+        self._normalize_container_host_config_numbers(kwargs)
         kwargs.setdefault("detach", True)
         return kwargs
 
@@ -1586,14 +1979,118 @@ class DockerService:
         return value
 
     @staticmethod
-    def _cpu_limit_to_nano_cpus(value: Any) -> int | None:
+    def _docker_integer(value: Any, field: str, *, minimum: int = 0) -> int:
+        """Decode known Docker integer fields, not arbitrary nested payload values.
+
+        Proto Struct numbers are IEEE-754 doubles; only exactly representable
+        safe integers may be normalized. Typed protobuf int64 values arrive
+        as Python ints or canonical decimal strings and retain their range.
+        """
+        if type(value) is int:
+            integer = value
+        elif type(value) is float and math.isfinite(value) and value.is_integer() and abs(value) <= _STRUCT_SAFE_INTEGER_MAX:
+            integer = int(value)
+        elif type(value) is str and len(value) <= 20 and re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value):
+            integer = int(value)
+        else:
+            raise ValueError(f"{field} must be a finite integral Docker resource value")
+        if not minimum <= integer <= _DOCKER_INT64_MAX:
+            raise ValueError(f"{field} is outside the Docker resource integer range")
+        return integer
+
+    @classmethod
+    def _docker_memory_bytes(cls, value: Any) -> int:
+        if type(value) is not str:
+            return cls._docker_integer(value, "mem_limit")
+        # Preserve Docker SDK's supported B/K/M/G memory sizes without
+        # rounding a fractional byte or routing int64 through a double.
+        match = _MEMORY_TEXT.fullmatch(value) if len(value) <= 64 else None
+        if match is None:
+            raise ValueError("mem_limit must be a finite byte count or Docker memory size")
+        digits, suffix = match.groups()
+        suffix = suffix.lower()
+        if len(suffix) == 2 and suffix.endswith("b"):
+            suffix = suffix[:-1]
+        if suffix not in _DOCKER_MEMORY_UNITS:
+            raise ValueError("mem_limit has an invalid Docker memory unit")
         try:
-            cpus = float(value)
-        except (TypeError, ValueError):
-            return None
-        if cpus <= 0:
-            return None
-        return int(cpus * 1_000_000_000)
+            with localcontext() as context:
+                context.prec = 80
+                amount = Decimal(digits)
+                result = amount * _DOCKER_MEMORY_UNITS[suffix]
+                if (not result.is_finite() or (amount != 0 and result == 0)
+                        or result != result.to_integral_value() or not 0 <= result <= _DOCKER_INT64_MAX):
+                    raise ValueError("mem_limit must be an integral byte count in the Docker range")
+                return int(result)
+        except (InvalidOperation, ArithmeticError) as error:
+            raise ValueError("mem_limit is invalid") from error
+
+    @classmethod
+    def _docker_create_resource_value(cls, key: str, value: Any) -> int:
+        if key in {"memory", "mem_limit"}:
+            return cls._docker_memory_bytes(value)
+        if key == "cpu_limit":
+            return cls._cpu_limit_to_nano_cpus(value) or 0
+        return cls._docker_integer(value, key, minimum=-1 if key == "pids_limit" else 0)
+
+    @classmethod
+    def _normalize_container_host_config_numbers(cls, kwargs: dict) -> None:
+        """Normalize only numeric fields supported by this create payload.
+
+        Docker HostConfig.Memory, CpuShares, NanoCpus and PidsLimit are int64;
+        DeviceRequest.Count and RestartPolicy.MaximumRetryCount are Go int.
+        Preserve all other SDK values and leave engine validation in place.
+        """
+        if "mem_limit" in kwargs:
+            kwargs["mem_limit"] = cls._docker_memory_bytes(kwargs["mem_limit"])
+        for field, minimum in (("cpu_shares", 0), ("nano_cpus", 0), ("pids_limit", -1)):
+            if field in kwargs:
+                kwargs[field] = cls._docker_integer(kwargs[field], field, minimum=minimum)
+        restart = kwargs.get("restart_policy")
+        if isinstance(restart, dict) and "MaximumRetryCount" in restart:
+            kwargs["restart_policy"] = {
+                **restart,
+                "MaximumRetryCount": cls._docker_integer(restart["MaximumRetryCount"], "restart_policy.MaximumRetryCount"),
+            }
+        requests = kwargs.get("device_requests")
+        if isinstance(requests, list):
+            result = []
+            for request in requests:
+                if isinstance(request, dict) and ("Count" in request or "count" in request):
+                    normalized = dict(request)
+                    for field in ("Count", "count"):
+                        if field in normalized and normalized[field] is not None:
+                            normalized[field] = cls._docker_integer(normalized[field], "device_requests.Count", minimum=-1)
+                    if ("Count" in normalized and "count" in normalized
+                            and normalized["Count"] != normalized["count"]):
+                        raise ValueError("device_requests.Count aliases differ")
+                    result.append(normalized)
+                else:
+                    result.append(request)
+            kwargs["device_requests"] = result
+
+    @staticmethod
+    def _cpu_limit_to_nano_cpus(value: Any) -> int | None:
+        if type(value) not in {int, float, str}:
+            raise ValueError("cpu_limit must be a finite nonnegative CPU count")
+        try:
+            if type(value) is str and len(value) > 64:
+                raise ValueError("cpu_limit is invalid")
+            with localcontext() as context:
+                context.prec = 80
+                cpus = Decimal(str(value))
+                if not cpus.is_finite() or cpus < 0:
+                    raise ValueError("cpu_limit must be a finite nonnegative CPU count")
+                if cpus == 0:
+                    return None
+                nano_cpus = cpus * 1_000_000_000
+                if not 1 <= nano_cpus <= _DOCKER_INT64_MAX:
+                    raise ValueError("cpu_limit is outside the Docker NanoCpus range")
+                # Preserve prior CPU-ratio conversion to nanocpus (truncate
+                # only sub-nanocpu fractions, never drop a positive limit).
+                return int(nano_cpus)
+        except (InvalidOperation, ArithmeticError) as error:
+            raise ValueError("cpu_limit is invalid") from error
 
     @staticmethod
     def _device_requests_from_gpus(value: Any) -> list[Any] | None:

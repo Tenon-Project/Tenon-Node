@@ -112,5 +112,110 @@ class HealthAttachmentTests(unittest.TestCase):
         self.assertEqual(samples[0]["temperature_c"], 36)
 
 
+class RpcCollectStorageInventoryTests(unittest.TestCase):
+    def test_rpc_collect_inventory_passes_required_operation_and_tier_and_preserves_elevated(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from node_agent.gen.tenon_proto.tenon.node.v1 import storage_pb2
+        from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext, reset_rpc_context, set_rpc_context
+        from node_agent.rpc.handlers.storage import collect_storage_inventory
+        from node_agent.rpc.proto_helpers import json_fallback_to_obj
+        from node_agent.services.system_storage.actions import StorageActions
+
+        class _FakeStream:
+            def __init__(self, msg):
+                self._msg = msg
+                self.sent = []
+
+            async def recv_message(self):
+                return self._msg
+
+            async def send_message(self, msg):
+                self.sent.append(msg)
+
+        class _Actions(StorageActions):
+            def _service(self) -> StorageManagementService:
+                return StorageManagementService(backend=_Backend())
+
+            def _backend_health(self, paths: tuple[str, ...]):
+                return _Backend().collect_health(paths)
+
+        ctx = RpcNodeContext(
+            config_getter=lambda: {"safe": {"storage_inventory": True}},
+            token_getter=lambda: "tok",
+            outbound=GrpcOutboundBridge(lambda: "node-1"),
+        )
+        actions = _Actions(
+            config_getter=lambda: {"storage_inventory": True},
+            run=lambda argv, timeout: (127, "", "not found"),
+        )
+        stream = _FakeStream(storage_pb2.CollectStorageInventoryRequest(request_id="req-rpc-1"))
+        tok = set_rpc_context(ctx)
+        try:
+            with patch("node_agent.rpc.handlers.storage.build_context_storage_actions", return_value=actions):
+                asyncio.run(collect_storage_inventory(stream))
+        finally:
+            reset_rpc_context(tok)
+
+        self.assertEqual(len(stream.sent), 1)
+        resp = stream.sent[0]
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.request_id, "req-rpc-1")
+        self.assertEqual(resp.operation, "inventory")
+        self.assertEqual(resp.platform, "linux")
+        self.assertEqual(resp.tier, "a_read")
+        body = json_fallback_to_obj(resp.data, {})
+        self.assertIsInstance(body.get("devices"), list)
+        self.assertEqual(len(body["devices"]), 1)
+        self.assertIn("elevated", body)
+        self.assertIsInstance(body["elevated"], bool)
+
+    def test_rpc_collect_inventory_propagates_failure_result(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from node_agent.gen.tenon_proto.tenon.node.v1 import storage_pb2
+        from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext, reset_rpc_context, set_rpc_context
+        from node_agent.rpc.handlers.storage import collect_storage_inventory
+
+        class _FakeStream:
+            def __init__(self, msg):
+                self._msg = msg
+                self.sent = []
+
+            async def recv_message(self):
+                return self._msg
+
+            async def send_message(self, msg):
+                self.sent.append(msg)
+
+        fake_actions = MagicMock()
+        fake_actions.collect_inventory = AsyncMock(return_value={
+            "request_id": "req-rpc-fail",
+            "ok": False,
+            "operation": "inventory",
+            "error_code": "backend_failed",
+            "message": "lsblk failed",
+        })
+        ctx = RpcNodeContext(
+            config_getter=lambda: {"safe": {"storage_inventory": True}},
+            token_getter=lambda: "tok",
+            outbound=GrpcOutboundBridge(lambda: "node-1"),
+        )
+        stream = _FakeStream(storage_pb2.CollectStorageInventoryRequest(request_id="req-rpc-fail"))
+        tok = set_rpc_context(ctx)
+        try:
+            with patch("node_agent.rpc.handlers.storage.build_context_storage_actions", return_value=fake_actions):
+                asyncio.run(collect_storage_inventory(stream))
+        finally:
+            reset_rpc_context(tok)
+
+        resp = stream.sent[0]
+        self.assertFalse(resp.ok)
+        self.assertEqual(resp.error_code, "backend_failed")
+        self.assertEqual(resp.message, "lsblk failed")
+
+
 if __name__ == "__main__":
     unittest.main()

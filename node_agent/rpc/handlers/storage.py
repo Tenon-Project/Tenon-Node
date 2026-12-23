@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 
@@ -209,13 +210,21 @@ async def collect_storage_inventory(stream: Any) -> None:
     ctx = get_rpc_context()
     actions = build_context_storage_actions(ctx)
     try:
-        result = await actions.collect_inventory({"request_id": req.request_id})
+        result = await actions.collect_inventory({
+            "request_id": req.request_id,
+            "operation": "inventory",
+            "tier": "a_read",
+            "payload": {},
+        })
+        if isinstance(result, dict) and result.get("ok"):
+            inner_data = result.get("data")
+            if isinstance(inner_data, dict) and "elevated" not in inner_data:
+                if "elevated" in result:
+                    inner_data["elevated"] = bool(result.get("elevated"))
+                elif hasattr(os, "geteuid"):
+                    inner_data["elevated"] = os.geteuid() == 0
         await stream.send_message(
-            _to_storage_op_response(
-                req.request_id,
-                "collect_inventory",
-                {"request_id": req.request_id, "ok": True, "data": result},
-            )
+            _to_storage_op_response(req.request_id, "inventory", result)
         )
     except (StorageError, ValueError, OSError) as exc:
         err_code = exc.code if isinstance(exc, StorageError) else "storage_inventory_failed"
@@ -223,7 +232,7 @@ async def collect_storage_inventory(stream: Any) -> None:
             storage_pb2.StorageOperationResponse(
                 request_id=req.request_id,
                 ok=False,
-                operation="collect_inventory",
+                operation="inventory",
                 error_code=err_code,
                 message=str(exc)[:512],
                 error=str(exc)[:512],

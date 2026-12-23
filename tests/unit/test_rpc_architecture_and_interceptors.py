@@ -416,3 +416,26 @@ async def test_pki_enrollment_uses_exact_paths_and_0600_key_and_renews_under_one
     assert not cert_needs_renewal(paths.cert_file.read_bytes(), now=now)
     if os.name != "nt":
         assert (os.stat(paths.key_file).st_mode & 0o777) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_probe_capabilities_not_blocked_by_system_service_management_safe_flag() -> None:
+    from node_agent.gen.tenon_proto.tenon.node.v1 import system_management_pb2
+
+    token = "probe-secret"
+    method = "/tenon.node.v1.SystemManagementService/ProbeCapabilities"
+    registered = get_registered_methods()
+    assert not registered[method].safe_flag
+    assert METHOD_POLICIES[method].safe_flag == ""
+
+    ctx = _new_ctx(
+        safe={"system_service_management": False, "system_firewall_management": False},
+        token=token,
+    )
+    req = system_management_pb2.ProbeCapabilitiesRequest(refresh=False)
+    meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
+    wrapped = build_grpclib_mapping(lambda: ctx)[method].func
+    stream = _FakeStream(req, meta)
+    await wrapped(stream)
+    assert len(stream.responses) == 1
+    assert isinstance(stream.responses[0], system_management_pb2.ProbeCapabilitiesResponse)
