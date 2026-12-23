@@ -74,7 +74,6 @@ async def system_user_gc(ctx: RpcNodeContext) -> None:
     SystemManagementServiceStub,
     "ProbeCapabilities",
     critical=True,
-    safe_flag="system_service_management",
     timeout_seconds=15.0,
 )
 async def probe_capabilities(stream: Any) -> None:
