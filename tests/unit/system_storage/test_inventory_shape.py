@@ -113,6 +113,56 @@ class HealthAttachmentTests(unittest.TestCase):
 
 
 class RpcCollectStorageInventoryTests(unittest.TestCase):
+    def test_rpc_collect_inventory_uses_uid_only_on_posix(self) -> None:
+        """POSIX 回填实际提权状态，Windows 不调用 POSIX 专属接口。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from node_agent.gen.tenon_proto.tenon.node.v1 import storage_pb2
+        from node_agent.rpc.context import GrpcOutboundBridge, RpcNodeContext, reset_rpc_context, set_rpc_context
+        from node_agent.rpc.handlers.storage import collect_storage_inventory
+        from node_agent.rpc.proto_helpers import json_fallback_to_obj
+
+        ctx = RpcNodeContext(
+            config_getter=lambda: {"safe": {"storage_inventory": True}},
+            token_getter=lambda: "tok",
+            outbound=GrpcOutboundBridge(lambda: "node-1"),
+        )
+        for platform, uid, carries_elevated, expected in (
+            ("posix", 0, False, True),
+            ("posix", 1000, False, False),
+            ("nt", None, False, None),
+            ("nt", None, True, True),
+        ):
+            with self.subTest(platform=platform, uid=uid, carries_elevated=carries_elevated):
+                data = {"devices": []}
+                result = {"ok": True, "data": data}
+                if carries_elevated:
+                    result["elevated"] = True
+                actions = SimpleNamespace(collect_inventory=AsyncMock(return_value=result))
+                stream = SimpleNamespace(
+                    recv_message=AsyncMock(return_value=storage_pb2.CollectStorageInventoryRequest(request_id="req")),
+                    send_message=AsyncMock(),
+                )
+                get_uid = Mock(return_value=uid)
+                host_os = SimpleNamespace(name=platform, geteuid=get_uid)
+                token = set_rpc_context(ctx)
+                try:
+                    with patch("node_agent.rpc.handlers.storage.build_context_storage_actions", return_value=actions), \
+                         patch("node_agent.rpc.handlers.storage.os", host_os):
+                        asyncio.run(collect_storage_inventory(stream))
+                finally:
+                    reset_rpc_context(token)
+                resp = stream.send_message.call_args.args[0]
+                body = json_fallback_to_obj(resp.data, {})
+                self.assertTrue(resp.ok)
+                self.assertEqual(body.get("elevated"), expected)
+                if platform == "posix":
+                    get_uid.assert_called_once_with()
+                else:
+                    get_uid.assert_not_called()
+
     def test_rpc_collect_inventory_passes_required_operation_and_tier_and_preserves_elevated(self) -> None:
         import asyncio
         from unittest.mock import patch

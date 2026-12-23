@@ -221,7 +221,7 @@ async def collect_storage_inventory(stream: Any) -> None:
             if isinstance(inner_data, dict) and "elevated" not in inner_data:
                 if "elevated" in result:
                     inner_data["elevated"] = bool(result.get("elevated"))
-                elif hasattr(os, "geteuid"):
+                elif os.name == "posix":
                     inner_data["elevated"] = os.geteuid() == 0
         await stream.send_message(
             _to_storage_op_response(req.request_id, "inventory", result)
