@@ -64,6 +64,21 @@ def test_owned_platform_group_requires_current_workload_reference(owner_service)
     assert any("groups=('smu-platform-current',)" in call or "extra_groups=('smu-platform-current',)" in call for call in backend.calls)
 
 
+def test_linux_runner_termination_uses_verified_job_cgroup_not_uid(owner_service, monkeypatch) -> None:
+    service, backend = owner_service
+    job = _job("owner-a", "current-job")
+    monkeypatch.setattr("node_agent.services.system_users.service.backend_mod.platform_family", lambda: "linux")
+    calls = []
+    monkeypatch.setattr(backend, "kill_owned_job_processes",
+                        lambda username, **kwargs: calls.append((username, kwargs)), raising=False)
+    monkeypatch.setattr(backend, "kill_user_processes", lambda username: pytest.fail("unsafe UID-wide kill"))
+    service.terminate_job_processes("current-job", owner_plugin_id="owner-a")
+    assert calls == [(job.username, {"owner_plugin_id":"owner-a","workload_id":"current-job"})]
+    with pytest.raises(SystemUserError):
+        service.terminate_job_processes("current-job", owner_plugin_id="other-owner")
+    assert len(calls) == 1
+
+
 def test_platform_home_must_match_registered_owner_group_and_workload(owner_service, tmp_path) -> None:
     service, _ = owner_service
     first = _platform("owner-a", "first-panel-user", "smu-platform-first", "current-job")

@@ -2,7 +2,7 @@
 
 三个平台各自的账户/组/进程管理命令集合：
 
-* **Linux**：``useradd``/``usermod``/``userdel``/``pkill``；
+* **Linux**：``useradd``/``usermod``/``userdel``/精确 systemd 任务单元；
 * **macOS**：``dscl``（Directory Service 命令行）+ ``killall -U``——写路径
   需要节点以 root 运行（launchd 部署形态），权限不足报
   ``elevated_required``；
@@ -185,6 +185,41 @@ class PlatformBackend:
         )
 
 
+def _linux_process_uids(proc_root: Path = Path("/proc")) -> set[int]:
+    """枚举宿主可见进程的全部 UID，包括容器 PID 命名空间中的进程。"""
+    found: set[int] = set()
+    try:
+        processes = tuple(proc_root.iterdir())
+        for process in processes:
+            if not process.name.isdigit():
+                continue
+            try:
+                lines = (process / "status").read_text(encoding="utf-8", errors="replace").splitlines()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            uid_line = next((line for line in lines if line.startswith("Uid:")), "")
+            fields = uid_line.split()[1:]
+            if len(fields) != 4:
+                if not process.exists():
+                    continue
+                raise ValueError("missing process UID")
+            found.update(int(field) for field in fields)
+    except (OSError, ValueError) as exc:
+        raise SystemUserError("conflict", "无法完整检查宿主进程 UID，拒绝账户变更") from exc
+    return found
+
+
+def _next_linux_job_uid(uid_min: int) -> int:
+    """避开系统用户段、已有 passwd 账户及容器实际使用的 UID。"""
+    if pwd is None:
+        raise SystemUserError("unsupported", "Linux UID 数据库不可用")
+    used = {int(entry.pw_uid) for entry in pwd.getpwall()} | _linux_process_uids()
+    for uid in range(max(20000, int(uid_min)), 60000):
+        if uid not in used:
+            return uid
+    raise SystemUserError("conflict", "没有可用的独立任务 UID")
+
+
 class LinuxBackend(PlatformBackend):
     """useradd 系命令；受管用户所在的生产平台。"""
 
@@ -207,11 +242,9 @@ class LinuxBackend(PlatformBackend):
         uid_min: int = 1000,
     ) -> CommandOutcome:
         """useradd；home 父链由调用方先建好（useradd 不递归）。"""
-        del uid_min
         argv: list[str] = ["useradd"]
         if system:
-            argv.append("--system")
-            argv.append("--no-create-home")
+            argv.extend(("--system", "--no-create-home", "--uid", str(_next_linux_job_uid(uid_min))))
         else:
             argv.append("--create-home" if create_home else "--no-create-home")
             if home is not None:
@@ -237,21 +270,58 @@ class LinuxBackend(PlatformBackend):
         del restore_shell
         return self.run(("usermod", "--lock" if locked else "--unlock", username))
 
+    @staticmethod
+    def _account_uid_in_use(username: str) -> bool:
+        if pwd is None:
+            raise SystemUserError("unsupported", "Linux UID 数据库不可用")
+        try:
+            uid = int(pwd.getpwnam(username).pw_uid)
+        except KeyError:
+            return False
+        return uid in _linux_process_uids()
+
     def delete_user(self, username: str) -> CommandOutcome:
-        """userdel。"""
+        """存在相同 UID 的进程时拒绝删除；绝不强制删除或发送全 UID 信号。"""
+        if self._account_uid_in_use(username):
+            return CommandOutcome.failure("账户 UID 仍被进程使用，拒绝删除")
         return self.run(("userdel", username), timeout=10)
 
     def kill_user_processes(self, username: str) -> None:
-        """pkill -u（尽力而为）。"""
-        pkill = shutil.which("pkill")
-        if pkill is None:
-            return
-        try:
-            subprocess.run(
-                [pkill, "-u", username], capture_output=True, text=True, timeout=_KILL_TIMEOUT,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return
+        """Linux 无法用数字 UID 证明进程归属；通用账户清理安全拒绝。"""
+        if self._account_uid_in_use(username):
+            raise SystemUserError("conflict", "账户 UID 仍被进程使用，不能按 UID 终止")
+
+    def kill_owned_job_processes(self, username: str, *, owner_plugin_id: str, workload_id: str) -> None:
+        """仅停止当前已登记任务派生、且 service 用户与 cgroup 均匹配的单元。"""
+        expected = "sm-work-" + hashlib.sha256(workload_id.encode("utf-8")).hexdigest()[:12]
+        if username != expected or not owner_plugin_id or not workload_id:
+            raise SystemUserError("permission_denied", "任务账户与工作负载不匹配")
+        key = hashlib.sha256(f"{owner_plugin_id}:{workload_id}".encode("utf-8")).hexdigest()[:24]
+        prefix = f"sm-workload-{key}-"
+        pattern = re.compile(re.escape(prefix) + r"[a-f0-9]{12}\.service")
+        listed = self.run(("systemctl", "list-units", "--all", "--type=service", "--no-legend", "--plain", "--", prefix + "*.service"), timeout=_KILL_TIMEOUT)
+        if not listed.ok:
+            raise SystemUserError("operation_failed", "无法检查受管任务单元，拒绝按 UID 清理")
+        for line in listed.raw.splitlines():
+            fields = line.split()
+            if not fields or not pattern.fullmatch(fields[0]):
+                continue
+            unit = fields[0]
+            shown = self.run(("systemctl", "show", "--property=Id", "--property=User", "--property=ControlGroup", "--property=ActiveState", "--property=LoadState", "--", unit), timeout=_KILL_TIMEOUT)
+            if not shown.ok:
+                if "not found" in shown.raw.lower() or "not loaded" in shown.raw.lower():
+                    continue
+                raise SystemUserError("operation_failed", "无法核验任务单元归属")
+            info = dict(row.split("=", 1) for row in shown.raw.splitlines() if "=" in row)
+            if info.get("LoadState") == "not-found" or (
+                info.get("ActiveState") in {"inactive", "failed"} and not info.get("ControlGroup")
+            ):
+                continue
+            if info.get("Id") != unit or info.get("User") != username or info.get("ControlGroup") != f"/system.slice/{unit}":
+                raise SystemUserError("permission_denied", "任务单元用户或 cgroup 与登记归属不匹配")
+            stopped = self.run(("systemctl", "stop", "--", unit), timeout=_KILL_TIMEOUT)
+            if not stopped.ok and "not loaded" not in stopped.raw.lower() and "not found" not in stopped.raw.lower():
+                raise SystemUserError("operation_failed", "终止受管任务单元失败")
 
     def account_exists(self, username: str) -> bool:
         """id 命令探测（与既有隔离契约一致）。"""

@@ -16,6 +16,8 @@ Windows 命令在 POSIX CI 上无法执行——后端把「组装 argv」与「
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -133,12 +135,68 @@ class TestLinuxBackendSemantics:
         """任务用户保持 --system --no-create-home 契约。"""
         backend = B.LinuxBackend()
         recorder = _patch_run(monkeypatch, backend)
+        monkeypatch.setattr(B.pwd, "getpwall", lambda: [SimpleNamespace(pw_uid=20000), SimpleNamespace(pw_uid=20001)])
+        monkeypatch.setattr(B, "_linux_process_uids", lambda: {996, 20002})
         backend.create_user(
             username="sm-work-x", shell="/usr/sbin/nologin", comment="job",
             home=None, create_home=False, system=True, extra_groups=(),
         )
         argv = recorder.argvs[0]
         assert "--system" in argv and "--no-create-home" in argv
+        assert argv[argv.index("--uid") + 1] == "20003"
+
+    def test_generic_linux_uid_collision_refuses_kill_or_delete(self, monkeypatch):
+        backend = B.LinuxBackend()
+        recorder = _patch_run(monkeypatch, backend)
+        monkeypatch.setattr(B.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=996))
+        monkeypatch.setattr(B, "_linux_process_uids", lambda: {996})
+        with pytest.raises(C.SystemUserError, match="不能按 UID"):
+            backend.kill_user_processes("sm-work-test")
+        assert not backend.delete_user("sm-work-test").ok
+        assert recorder.argvs == []
+
+    def test_owned_job_cleanup_stops_only_verified_exact_unit(self, monkeypatch):
+        backend = B.LinuxBackend()
+        owner, job = "owner-a", "job-a"
+        username = "sm-work-" + hashlib.sha256(job.encode()).hexdigest()[:12]
+        key = hashlib.sha256(f"{owner}:{job}".encode()).hexdigest()[:24]
+        unit = f"sm-workload-{key}-abcdef012345.service"
+        other = "docker-a2d7377b987db694.scope"
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1] == "list-units":
+                return B.CommandOutcome(True, f"{unit} loaded active running job\n{other} loaded active running dbus")
+            if argv[1] == "show":
+                return B.CommandOutcome(True, f"Id={unit}\nUser={username}\nControlGroup=/system.slice/{unit}\nActiveState=active\nLoadState=loaded")
+            return B.CommandOutcome(True)
+        monkeypatch.setattr(backend, "run", run)
+        backend.kill_owned_job_processes(username, owner_plugin_id=owner, workload_id=job)
+        assert ("systemctl", "stop", "--", unit) in calls
+        assert not any(other in command for command in calls)
+        assert not any("pkill" in command for command in calls)
+
+    @pytest.mark.parametrize("wrong", ["User", "ControlGroup"])
+    def test_owned_job_cleanup_rejects_wrong_unit_metadata(self, monkeypatch, wrong):
+        backend = B.LinuxBackend()
+        owner, job = "owner-a", "job-a"
+        username = "sm-work-" + hashlib.sha256(job.encode()).hexdigest()[:12]
+        key = hashlib.sha256(f"{owner}:{job}".encode()).hexdigest()[:24]
+        unit = f"sm-workload-{key}-abcdef012345.service"
+        calls = []
+        fields = {"Id":unit,"User":username,"ControlGroup":f"/system.slice/{unit}","ActiveState":"active","LoadState":"loaded"}
+        fields[wrong] = "unrelated-dbus"
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1] == "list-units":
+                return B.CommandOutcome(True, unit)
+            if argv[1] == "show":
+                return B.CommandOutcome(True, "\n".join(f"{k}={v}" for k,v in fields.items()))
+            raise AssertionError("must not stop unverified unit")
+        monkeypatch.setattr(backend, "run", run)
+        with pytest.raises(C.SystemUserError, match="归属"):
+            backend.kill_owned_job_processes(username, owner_plugin_id=owner, workload_id=job)
+        assert not any(command[1] == "stop" for command in calls)
 
 
 class TestMacOSBackendSemantics:

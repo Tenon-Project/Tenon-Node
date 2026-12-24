@@ -1402,7 +1402,21 @@ class SystemUserService:
         return backend_mod.require_backend(action)
 
     def _kill_user_processes(self, username: str) -> None:
-        """终止该用户的全部进程（平台后端分发）。"""
+        """Linux 只允许停止本任务确定的 service；数字 UID 不能证明进程归属。"""
+        if backend_mod.platform_family() == "linux":
+            record = registry.get_by_username(username)
+            backend = self._backend()
+            if record is not None and record.kind == "job" and record.external_key and record.external_key.startswith("job:"):
+                if not record.owner_plugin_id:
+                    raise SystemUserError("permission_denied", "任务账户缺少插件归属，拒绝终止进程")
+                backend.kill_owned_job_processes(
+                    username, owner_plugin_id=str(record.owner_plugin_id),
+                    workload_id=str(record.external_key).removeprefix("job:"),
+                )
+            else:
+                # 通用账号不知道进程属于哪一个工作负载；存在同 UID 进程时失败关闭。
+                backend.kill_user_processes(username)
+            return
         try:
             self._backend().kill_user_processes(username)
         except SystemUserError:
