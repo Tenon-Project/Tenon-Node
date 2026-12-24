@@ -1354,6 +1354,8 @@ class NodePluginRuntimePort:
         timeout_seconds: int,
         output_action: str,
         output_context: Mapping[str, object],
+        output_summary: bool = False,
+        output_projection: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """在受控工作区执行一个有界进程并通过声明 action 回传输出。"""
         self._require("runtime.process")
@@ -1375,6 +1377,8 @@ class NodePluginRuntimePort:
                 timeout_seconds=timeout_seconds,
                 output_action=output_action,
                 output_context=output_context,
+                output_summary=output_summary,
+                output_projection=output_projection,
             )
         finally:
             self._holding_lease = False
@@ -1390,6 +1394,8 @@ class NodePluginRuntimePort:
         timeout_seconds: int,
         output_action: str,
         output_context: Mapping[str, object],
+        output_summary: bool = False,
+        output_projection: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """``run_process`` 的实际实现（调用方已持有写入租约）。"""
         full_output_action = self._outbound_action(output_action)
@@ -1401,6 +1407,21 @@ class NodePluginRuntimePort:
         process_env = self._validate_env(env)
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
             raise ValueError("timeout_seconds 必须是正整数")
+        if not isinstance(output_summary, bool):
+            raise ValueError("output_summary must be boolean")
+        if output_projection is not None and not output_summary:
+            raise ValueError("output projection requires summary mode")
+        projection = None
+        if output_projection is not None:
+            # Read only files inside this owner workload. No filesystem paths or
+            # arbitrary process text are returned to the remote caller.
+            try:
+                projection = await asyncio.to_thread(
+                    self._build_output_projection, workload_id, output_projection)
+            except Exception as exc:
+                # A telemetry projection cannot block the authorized foreground
+                # process. Fall back to numeric counters, never unfiltered text.
+                logging.getLogger(__name__).warning("output projection unavailable: %s", type(exc).__name__)
         process = await asyncio.create_subprocess_exec(
             *arguments,
             cwd=str(working_directory),
@@ -1409,6 +1430,9 @@ class NodePluginRuntimePort:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=(os.name != "nt"),
         )
+        if output_summary:
+            return await self._summarize_process_output(
+                process, full_output_action, output_context, timeout_seconds, projection)
         timed_out = False
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
@@ -1426,6 +1450,272 @@ class NodePluginRuntimePort:
             # 避免上层只看到退出码（stderr 全文另经 output 动作旁路回传）。
             "stderr_tail": stderr.decode("utf-8", errors="replace")[-_PROCESS_STDERR_TAIL_BYTES :],
         }
+
+    def _build_output_projection(self, workload_id: str, spec: Mapping[str, object]):
+        """Generic literal-prefix and local filename-catalog projection."""
+        self._require("runtime.workspace")
+        self._require_capability("workspace")
+        if (not isinstance(spec, Mapping)
+                or set(spec) != {"relative_path", "suffix", "prefixes", "min_components", "allow_empty_prefixes"}):
+            raise ValueError("invalid output projection")
+        root = self._resolve_no_symlink("workload", workload_id, str(spec["relative_path"]))
+        suffix = spec["suffix"]
+        prefixes = spec["prefixes"]
+        minimum = spec["min_components"]
+        allow_empty = spec["allow_empty_prefixes"]
+        if (not isinstance(suffix, str) or re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix) is None
+                or not isinstance(prefixes, (list, tuple)) or not 1 <= len(prefixes) <= 12
+                or type(minimum) is not int or not 2 <= minimum <= 8
+                or not isinstance(allow_empty, (list, tuple))
+                or any(type(i) is not int or not 0 <= i < len(prefixes) for i in allow_empty)
+                or any(not isinstance(value, str) or not 1 <= len(value) <= 80
+                       or not value.isascii() or any(ord(c) < 32 or ord(c) > 126 for c in value)
+                       for value in prefixes)):
+            raise ValueError("invalid output projection catalog")
+        catalog = {}
+        # Count every entry, not just suffix matches; do not follow symbolic
+        # links. Nested signed wheelhouse layouts are supported within a small
+        # fixed depth and one total traversal budget. If exceeded, discard the
+        # entire catalog rather than partially trusting an arbitrary listing.
+        if os.name != "posix":
+            # A platform without descriptor-relative no-follow traversal
+            # retains numeric telemetry, never a potentially unsafe catalog.
+            raise ValueError("secure output projection unavailable on platform")
+        entries_seen = 0
+        files = []
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+        def scan(descriptor: int, depth: int) -> None:
+            nonlocal entries_seen
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    entries_seen += 1
+                    if entries_seen > 512:
+                        raise ValueError("output projection catalog traversal limit")
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth >= 4:
+                            raise ValueError("output projection catalog depth limit")
+                        child = os.open(entry.name, flags, dir_fd=descriptor)
+                        try:
+                            scan(child, depth + 1)
+                        finally:
+                            os.close(child)
+                    elif entry.name.endswith(suffix) and entry.is_file(follow_symlinks=False):
+                        files.append(entry.name)
+
+        # Re-open each segment from the trusted owner root with O_NOFOLLOW.
+        # This also rejects a directory replaced with a symlink after the
+        # initial resolve/check, including another workload of this owner.
+        descriptor = os.open(self._root, flags)
+        try:
+            for component in root.relative_to(self._root).parts:
+                child = os.open(component, flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = child
+            scan(descriptor, 0)
+        finally:
+            os.close(descriptor)
+        for filename in files:
+            stem = filename[:-len(suffix)]
+            pieces = stem.split("-")
+            if (len(pieces) < minimum or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]{0,63}", pieces[0]) is None
+                    or re.fullmatch(r"[0-9][A-Za-z0-9._+]{0,47}", pieces[1]) is None
+                    or len(filename) > 200 or re.fullmatch(r"[A-Za-z0-9_.+-]+", filename) is None):
+                continue
+            name = pieces[0].replace("_", "-")
+            versioned = name + "-" + pieces[1]
+            for alias in (filename, stem, pieces[0] + "-" + pieces[1], versioned):
+                catalog[alias.casefold()] = versioned
+            catalog[pieces[0].casefold()] = name
+            catalog[name.casefold()] = name
+        return tuple(prefixes), catalog, frozenset(allow_empty)
+
+    @staticmethod
+    def _project_output_line(line: bytes, projection):
+        """Return only verified tokens, never the received line itself."""
+        if projection is None or len(line) > 4096:
+            return None
+        prefixes, catalog, allow_empty = projection
+        try:
+            text = line.decode("ascii").strip()
+        except UnicodeDecodeError:
+            return None
+        # Reject credential-shaped content, URLs and escape/control characters.
+        if (any(ord(c) < 32 or ord(c) > 126 for c in text)
+                or any(marker in text for marker in ("://", "?", "#", "@", "=", "\\"))):
+            return None
+        for index, prefix in enumerate(prefixes):
+            if not text.startswith(prefix):
+                continue
+            tokens = []
+            for word in text[len(prefix):].replace(",", " ").split():
+                # Paths are discarded; only a catalog match can be emitted.
+                candidate = word.rsplit("/", 1)[-1]
+                verified = catalog.get(candidate.casefold())
+                if verified is not None and verified not in tokens:
+                    tokens.append(verified)
+                    if len(tokens) == 64:
+                        break
+            return {"kind": index, "tokens": tokens} if tokens or index in allow_empty else None
+        return None
+
+    async def _summarize_process_output(
+        self, process, action: str, context: Mapping[str, object], timeout_seconds: int,
+        projection=None,
+    ) -> dict[str, object]:
+        """Opt-in live bounded foreground output counters; no raw content."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        counters = {"stdout": 0, "stderr": 0}
+        sequence = 0
+        timed_out = False
+        projected = []
+        records_ready = asyncio.Event()
+        skipped = 0
+
+        def add_line(line: bytes) -> None:
+            nonlocal skipped
+            if not line or projection is None:
+                return
+            record = self._project_output_line(line, projection)
+            if record is not None and len(projected) < 128 and sequence < 239:
+                projected.append(record)
+                if len(projected) >= 16:
+                    records_ready.set()
+            else:
+                skipped = min(2**40, skipped + 1)
+
+        async def drain(name, reader):
+            nonlocal skipped
+            pending = bytearray()
+            oversized = False
+            if reader is not None:
+                while payload := await reader.read(_OUTPUT_CHUNK_BYTES):
+                    counters[name] = min(2**40, counters[name] + len(payload))
+                    if projection is None:
+                        continue
+                    # Bounded per-stream line assembly; handles arbitrary chunks
+                    # and CR progress lines without publishing truncated prefixes.
+                    for part in re.split(b"([\\r\\n])", payload):
+                        if part in (b"\r", b"\n"):
+                            if not oversized:
+                                add_line(bytes(pending))
+                            pending.clear()
+                            oversized = False
+                        elif not oversized:
+                            if len(pending) + len(part) > 4096:
+                                pending.clear()
+                                oversized = True
+                                skipped = min(2**40, skipped + 1)
+                            else:
+                                pending.extend(part)
+                if pending and not oversized:
+                    add_line(bytes(pending))
+
+        tasks = [asyncio.create_task(drain("stdout", process.stdout)),
+                 asyncio.create_task(drain("stderr", process.stderr)),
+                 asyncio.create_task(process.wait())]
+        completion = asyncio.gather(*tasks)
+
+        def terminate() -> None:
+            # A reaped child no longer owns this PID/PGID. In particular the
+            # final telemetry report can outlive the child and be cancelled.
+            # Do not signal a possibly unrelated reused process group. Still
+            # running POSIX children were launched in their own session.
+            if process.returncode is not None:
+                return
+            try:
+                if os.name != "nt":
+                    if os.getpgid(process.pid) != process.pid:
+                        return
+                    if hasattr(os, "waitid"):
+                        # A child watcher may reap before transport returncode
+                        # updates, so check child ownership/non-exit as well.
+                        try:
+                            if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                                return
+                        except ChildProcessError:
+                            return
+                    # No await between identity verification and signal.
+                    if process.returncode is None:
+                        os.killpg(process.pid, signal_module.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+
+        async def report(finished: bool):
+            nonlocal sequence
+            sequence += 1
+            data = dict(context)
+            records = tuple(projected[:16])
+            del projected[:16]
+            if len(projected) < 16:
+                records_ready.clear()
+            data.update(
+                stream="stdout", seq=sequence,
+                stdout_bytes=counters["stdout"], stderr_bytes=counters["stderr"],
+                elapsed_seconds=min(3600, int(loop.time() - started)),
+                finished=finished,
+                exit_code=process.returncode if finished else None,
+                timed_out=timed_out,
+                records=list(records), skipped_lines=skipped,
+            )
+            try:
+                await asyncio.wait_for(
+                    self._websocket.websocket_send_json({"action": action, "data": data}),
+                    timeout=2,
+                )
+            except Exception:
+                pass
+
+        try:
+            while not completion.done():
+                remaining = timeout_seconds - (loop.time() - started)
+                if remaining <= 0:
+                    timed_out = True
+                    terminate()
+                    break
+                ready = asyncio.create_task(records_ready.wait())
+                if sequence >= 239:
+                    ready.cancel()
+                try:
+                    done, _ = await asyncio.wait(
+                        (completion, ready) if sequence < 239 else (completion,),
+                        timeout=min(15, remaining), return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    ready.cancel()
+                    await asyncio.gather(ready, return_exceptions=True)
+                if (completion not in done and sequence < 239
+                        and loop.time() - started < timeout_seconds):
+                    await report(False)
+            try:
+                await asyncio.wait_for(asyncio.shield(completion), timeout=5)
+            except asyncio.TimeoutError:
+                terminate()
+                raise RuntimeError("foreground process pipes failed to close") from None
+            # A burst before completion may queue several batches. Preserve
+            # them without falsely claiming the process is still running.
+            while len(projected) > 16 and sequence < 239:
+                await report(True)
+            if len(projected) > 16:
+                skipped += len(projected) - 16
+                del projected[16:]
+            await report(True)
+            return {"pid": process.pid, "exit_code": process.returncode,
+                    "timed_out": timed_out, "stderr_tail": ""}
+        except BaseException:
+            terminate()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            with contextlib.suppress(BaseException):
+                await completion
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=5)
+            raise
 
     async def start_process(
         self,
