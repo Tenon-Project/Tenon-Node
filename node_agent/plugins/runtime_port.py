@@ -1515,12 +1515,13 @@ class NodePluginRuntimePort:
                 read_write_property = "--property=ReadWritePaths=" + " ".join(self._systemd_path(path) for path in writable_paths)
                 command = (
                     *(argument for argument in wrapped_arguments[:separator] if not argument.startswith("--property=ReadWritePaths=")),
-                    f"--unit={systemd_unit}",
-                    *(f"--setenv={key}" for key in process_env), read_write_property,
+                    f"--unit={systemd_unit}", read_write_property,
                     "--", *self._native_launcher_argv(),
                 )
+                # systemd 249 不接受 --setenv=NAME；启动器已通过私有 stdin
+                # 收到过滤后的任务环境，无需把任务变量传给宿主 systemd-run。
                 request = self._native_request(arguments, isolation, working_directory, workload_id, process_env)
-                process, process_id = await self._start_launcher(command, request, workload_id, env=process_env, systemd_unit=systemd_unit)
+                process, process_id = await self._start_launcher(command, request, workload_id, systemd_unit=systemd_unit)
             else:
                 process = await asyncio.create_subprocess_exec(
                     *wrapped_arguments,

@@ -403,7 +403,7 @@ def test_systemd_start_uses_pid_handshake_and_private_environment(tmp_path: Path
         """检查请求及清理阶段的 unit 归属。"""
         result = await port.start_process(
             workload_id="job-1", argv=(sys.executable,), cwd="workspace",
-            env={"HOME": str(home), "TOKEN": "private-environment-value"},
+            env={"HOME": str(home), "TOKEN": "private-environment-value", "UNAPPROVED": "filtered-value"},
             timeout_seconds=10, output_action="output", state_action="state", event_context={},
             isolation=isolation,
         )
@@ -411,8 +411,11 @@ def test_systemd_start_uses_pid_handshake_and_private_environment(tmp_path: Path
         command, request, workload_id = start.await_args.args
         assert workload_id == "job-1"
         assert not any("private-environment-value" in argument for argument in command)
-        assert "--setenv=TOKEN" in command
+        assert not any(argument.startswith("--setenv") for argument in command)
+        assert start.await_args.kwargs.get("env") is None
         assert request.env["TOKEN"] == "private-environment-value"
+        assert request.env["HOME"] == str(home)
+        assert "UNAPPROVED" not in request.env
         paths = [argument for argument in command if argument.startswith("--property=ReadWritePaths=")]
         assert len(paths) == 1 and str(directory) in paths[0] and str(home) in paths[0]
         unit = start.await_args.kwargs["systemd_unit"]
