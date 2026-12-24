@@ -17,6 +17,7 @@ import pytest
 
 from node_agent.plugins import native_process as native
 from node_agent.plugins.runtime_port import NodePluginRuntimePort
+from utils.security import SecurityError
 
 
 def _request(tmp_path: Path) -> dict[str, object]:
@@ -393,6 +394,9 @@ def test_systemd_start_uses_pid_handshake_and_private_environment(tmp_path: Path
     monkeypatch.setattr(port, "_terminate_process", AsyncMock())
     monkeypatch.setattr(port._system_users, "terminate_job_processes", Mock())
     home = port._system_users.home_root("native-owner") / "panel-user-1/home"
+    home.mkdir(parents=True)
+    validate_home = Mock()
+    monkeypatch.setattr(port._system_users, "validate_platform_home", validate_home)
     isolation = {
         "mode": "restricted", "run_as_user": "runner", "cpu_limit_percent": 100,
         "memory_limit_mb": 512, "disk_limit_mb": 1024, "pids_limit": 64,
@@ -418,11 +422,67 @@ def test_systemd_start_uses_pid_handshake_and_private_environment(tmp_path: Path
         assert "UNAPPROVED" not in request.env
         paths = [argument for argument in command if argument.startswith("--property=ReadWritePaths=")]
         assert len(paths) == 1 and str(directory) in paths[0] and str(home) in paths[0]
+        assert f'--property=TemporaryFileSystem="{port.data_root_of()}":ro,mode=0711' in command
+        assert f'--property=BindPaths="{directory}" "{home}"' in command
+        validate_home.assert_called_once_with("smu-private", home, owner_plugin_id="native-owner", workload_id="job-1")
         unit = start.await_args.kwargs["systemd_unit"]
         assert port._processes[9876].systemd_unit == unit
         await port.close()
         port._control_systemd.assert_awaited_once_with(unit)
     asyncio.run(run())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux systemd mount namespace")
+def test_systemd_namespace_masks_private_data_and_binds_only_current_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = tmp_path / "node"
+    runtime = node / "data" / "plugin_runtime"
+    runtime.mkdir(parents=True)
+    monkeypatch.chdir(node)
+    port = _port(runtime)
+    workspace = Path(port.ensure_directory("workload", "job-1", "workspace"))
+    other = Path(port.ensure_directory("workload", "job-other", "workspace"))
+    cache = Path(port.ensure_directory("cache", "env123", ""))
+    python = cache / "bin/python"
+    python.parent.mkdir()
+    python.touch()
+    home = port._system_users.home_root("native-owner") / "panel-user-1/home"
+    home.mkdir(parents=True)
+    from node_agent.services.system_users import SystemUserError
+    def validate_home(group, candidate, *, owner_plugin_id, workload_id):
+        if group != "smu-private" or candidate != home or owner_plugin_id != "native-owner" or workload_id != "job-1":
+            raise SystemUserError("permission_denied", "wrong registered platform HOME")
+    monkeypatch.setattr(port._system_users, "validate_platform_home", validate_home)
+    args = port._systemd_data_namespace_args(str(python), "job-1", workspace, (workspace, home), platform_group="smu-private")
+    assert args == (
+        f'--property=TemporaryFileSystem="{node / "data"}":ro,mode=0711',
+        f'--property=BindPaths="{workspace}" "{home}"',
+        f'--property=BindReadOnlyPaths="{cache}"',
+    )
+    assert str(other) not in " ".join(args)
+    with pytest.raises(SecurityError):
+        port._systemd_data_namespace_args(str(python), "job-1", other, (other,))
+    with pytest.raises(SecurityError):
+        port._systemd_data_namespace_args(str(python), "job-1", workspace, (workspace, other), platform_group="smu-private")
+    other_home = port._system_users.home_root("native-owner") / "panel-user-2/home"
+    other_home.mkdir(parents=True)
+    with pytest.raises(SecurityError, match="wrong registered"):
+        port._systemd_data_namespace_args(str(python), "job-1", workspace, (workspace, other_home), platform_group="smu-private")
+    nested = workspace / "subdir"
+    nested.mkdir()
+    nested_args = port._systemd_data_namespace_args(str(python), "job-1", nested, (nested,))
+    assert f'--property=BindPaths="{nested}"' in nested_args
+    assert f'--property=BindReadOnlyPaths="{workspace}" "{cache}"' in nested_args
+    malicious = workspace / "%n"
+    malicious.mkdir()
+    with pytest.raises(SecurityError, match="namespace path"):
+        port._systemd_data_namespace_args(str(python), "job-1", malicious, (malicious,))
+    link = port.owner_root() / "cache" / "linked"
+    link.symlink_to(cache, target_is_directory=True)
+    with pytest.raises(SecurityError):
+        port._systemd_data_namespace_args(str(link / "bin/python"), "job-1", workspace, (workspace,))
+    asyncio.run(port.close())
 
 
 def test_systemd_control_rejects_unowned_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

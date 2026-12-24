@@ -796,7 +796,7 @@ class SystemUserService:
             current.save(only=[ManagedUserRecord.extra_groups])
         return username
 
-    def _validate_platform_group(self, group: str, *, owner_plugin_id: str = "", workload_id: str = "") -> None:
+    def _validate_platform_group(self, group: str, *, owner_plugin_id: str = "", workload_id: str = "") -> ManagedUserRecord:
         """校验 platform_group 确实是本系统创建的平台用户的私有组。
 
         插件只传组名，节点必须自己核验归属：组名存在、形如 ``smu-``、且
@@ -815,6 +815,18 @@ class SystemUserService:
             raise SystemUserError("permission_denied", "平台用户组不属于当前插件及工作负载")
         if _group_exists(name) is False:
             raise SystemUserError("not_found", f"平台组不存在: {name}")
+        return record
+
+    @registry.serialized
+    def validate_platform_home(
+        self, group: str, home: Path, *, owner_plugin_id: str, workload_id: str,
+    ) -> None:
+        """将待挂载 HOME 严格绑定到本 owner、当前任务引用的注册平台用户。"""
+        owner = _require_owner(owner_plugin_id)
+        reference = _require_reference(workload_id, allow_empty=False)
+        record = self._validate_platform_group(group, owner_plugin_id=owner, workload_id=reference)
+        if not record.home_path or Path(record.home_path) != home or home.resolve() != home:
+            raise SystemUserError("permission_denied", "HOME 不属于当前任务的平台用户")
 
     @registry.serialized
     def terminate_job_processes(self, workload_id: str, *, owner_plugin_id: str = "") -> None:

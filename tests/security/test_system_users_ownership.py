@@ -64,6 +64,28 @@ def test_owned_platform_group_requires_current_workload_reference(owner_service)
     assert any("groups=('smu-platform-current',)" in call or "extra_groups=('smu-platform-current',)" in call for call in backend.calls)
 
 
+def test_platform_home_must_match_registered_owner_group_and_workload(owner_service, tmp_path) -> None:
+    service, _ = owner_service
+    first = _platform("owner-a", "first-panel-user", "smu-platform-first", "current-job")
+    second = _platform("owner-a", "second-panel-user", "smu-platform-second", "other-job")
+    root = service.home_root("owner-a")
+    first_home = root / "first/home"
+    second_home = root / "second/home"
+    first_home.mkdir(parents=True)
+    second_home.mkdir(parents=True)
+    first.home_path = str(first_home); first.save()
+    second.home_path = str(second_home); second.save()
+    service.validate_platform_home("smu-platform-first", first_home, owner_plugin_id="owner-a", workload_id="current-job")
+    for home, group, binding in (
+        (second_home, "smu-platform-first", "current-job"),
+        (second_home, "smu-platform-second", "current-job"),
+        (first_home, "smu-platform-first", "other-job"),
+    ):
+        with pytest.raises(SystemUserError) as error:
+            service.validate_platform_home(group, home, owner_plugin_id="owner-a", workload_id=binding)
+        assert error.value.code == "permission_denied"
+
+
 def test_job_creation_registers_group_without_adding_membership_twice(owner_service) -> None:
     service, backend = owner_service
     _platform("owner-a", "panel-user-a", "smu-platform-current", "current-job")

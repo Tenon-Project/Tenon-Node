@@ -1513,9 +1513,13 @@ class NodePluginRuntimePort:
                         raise SecurityError("managed process HOME is outside its owner")
                     writable_paths.append(home)
                 read_write_property = "--property=ReadWritePaths=" + " ".join(self._systemd_path(path) for path in writable_paths)
+                namespace = self._systemd_data_namespace_args(
+                    arguments[0], workload_id, working_directory, writable_paths,
+                    platform_group=str(isolation.get("platform_group") or ""),
+                )
                 command = (
                     *(argument for argument in wrapped_arguments[:separator] if not argument.startswith("--property=ReadWritePaths=")),
-                    f"--unit={systemd_unit}", read_write_property,
+                    f"--unit={systemd_unit}", read_write_property, *namespace,
                     "--", *self._native_launcher_argv(),
                 )
                 # systemd 249 不接受 --setenv=NAME；启动器已通过私有 stdin
@@ -1556,6 +1560,104 @@ class NodePluginRuntimePort:
             systemd_unit=systemd_unit,
         )
         return {"pid": process_id, "started_at": time.time()}
+
+    @staticmethod
+    def _systemd_exact_directory(path: Path, trusted_root: Path) -> Path:
+        """只接受受信根内真实目录，不把符号链接目标作为挂载源。"""
+        try:
+            relative = path.relative_to(trusted_root)
+        except ValueError as exc:
+            raise SecurityError("managed mount path outside its trusted root") from exc
+        if not path.is_absolute() or not trusted_root.is_absolute() or ".." in relative.parts:
+            raise SecurityError("invalid managed mount path")
+        current = trusted_root
+        for part in ("", *relative.parts):
+            if part:
+                current = current / part
+            if current.is_symlink() or not current.is_dir():
+                raise SecurityError("managed mount path must be a real directory")
+        return path
+
+    def _systemd_cache_bind_root(self, executable: str) -> Path | None:
+        """定位执行器所属的唯一 cache 资源，只读挂载而非整个 cache。"""
+        scope = self._root / "cache"
+        argument = Path(executable)
+        try:
+            relative = argument.relative_to(scope)
+        except ValueError:
+            return None
+        if len(relative.parts) < 2 or not _RESOURCE_RE.fullmatch(relative.parts[0]):
+            raise SecurityError("managed cache executable path is invalid")
+        resource = self._systemd_exact_directory(scope / relative.parts[0], self._root)
+        target = argument.resolve(strict=True)
+        if resource not in target.parents:
+            raise SecurityError("managed cache executable escapes its resource")
+        return resource
+
+    def _systemd_data_namespace_args(
+        self, executable: str, workload_id: str, cwd: Path, writable_paths: Sequence[Path],
+        *, platform_group: str = "",
+    ) -> tuple[str, ...]:
+        """将私有节点数据根在 service 内遮蔽，只绑定本次任务需要的目录。
+
+        宿主 data 常为 0700 且保存服务数据库；不能放宽 ACL 让任务读取它。
+        保留原始绝对路径（如 venv 脚本的 shebang），用实例独立的 tmpfs 和 bind
+        挂载提供最小访问面；挂载失败由 systemd 拒绝启动，不降级为开放目录。
+        """
+        runtime_root = self._root.parent
+        node_data_root = (Path.cwd() / "data").resolve()
+        mask_root = node_data_root if (
+            runtime_root == node_data_root or node_data_root in runtime_root.parents
+        ) else runtime_root
+        if mask_root in {Path("/"), Path("/usr"), Path("/var"), Path("/tmp"), Path("/home"), Path.cwd()}:
+            raise SecurityError("invalid private data namespace root")
+        self._systemd_exact_directory(runtime_root, mask_root)
+
+        # 任务只能绑定自身 workdir；另一个任务或 owner 即使路径存在也不能绑定。
+        workload_root = self._systemd_exact_directory(self._root / "workload" / workload_id, self._root)
+        workspace_root = self._systemd_exact_directory(cwd, workload_root)
+        readonly: list[Path] = []
+        writable: list[Path] = [workspace_root]
+        # 嵌套工作目录仍可读取当前任务的 workspace/inputs 等同级内容，
+        # 但只有该 cwd 可写；父 workspace 不会变成可写或暴露其他任务。
+        full_workspace = workload_root / "workspace"
+        if full_workspace in cwd.parents:
+            readonly.append(self._systemd_exact_directory(full_workspace, workload_root))
+        if (
+            len(writable_paths) > 2 or not writable_paths or writable_paths[0] != cwd
+            or bool(platform_group) != (len(writable_paths) == 2)
+        ):
+            raise SecurityError("invalid managed mount paths")
+        if len(writable_paths) == 2:
+            home_root = self._system_users.home_root(self._plugin_id)
+            home = writable_paths[1]
+            if home_root not in home.parents:
+                raise SecurityError("managed process HOME is outside its owner")
+            self._systemd_exact_directory(home_root, runtime_root)
+            home = self._systemd_exact_directory(home, home_root)
+            try:
+                self._system_users.validate_platform_home(
+                    platform_group, home, owner_plugin_id=self._plugin_id, workload_id=workload_id,
+                )
+            except SystemUserError as exc:
+                raise SecurityError(str(exc)) from exc
+            writable.append(home)
+        cache = self._systemd_cache_bind_root(executable)
+        if cache is not None:
+            readonly.append(cache)
+        paths = [mask_root, *writable, *readonly]
+        if any(mask_root not in path.parents for path in [*writable, *readonly]):
+            raise SecurityError("managed mount path outside private data namespace")
+        # systemd 的 bind/临时文件系统属性把冒号解释为源/目标/选项分隔符。
+        if any(":" in str(path) or "%" in str(path) for path in paths):
+            raise SecurityError("invalid managed systemd namespace path")
+        output = [
+            "--property=TemporaryFileSystem=" + self._systemd_path(mask_root) + ":ro,mode=0711",
+            "--property=BindPaths=" + " ".join(self._systemd_path(path) for path in writable),
+        ]
+        if readonly:
+            output.append("--property=BindReadOnlyPaths=" + " ".join(self._systemd_path(path) for path in readonly))
+        return tuple(output)
 
     async def _start_native_process(
         self,
