@@ -71,6 +71,41 @@ def runtime_port(tmp_path: Path):
         unregister_plugin_actions("sample-runtime")
 
 
+def test_versioned_host_python_restricts_executables(runtime_port, monkeypatch):
+    port, _ = runtime_port
+    native = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    assert port.host_executable(native) == sys.executable
+    assert port.host_executable("python") == sys.executable
+
+    other = "python3.12" if native != "python3.12" else "python3.11"
+    target = Path("/usr/bin") / other
+    local = Path("/usr/local/bin") / other
+    monkeypatch.setattr(
+        NodePluginRuntimePort, "_trusted_system_python",
+        staticmethod(lambda candidate: candidate == target),
+    )
+    assert port.host_executable(other) == str(target)
+    port._validate_process_executable(str(target))
+    with pytest.raises(PermissionError):
+        port._validate_process_executable(str(local))
+    for unsupported in ("bash", "/usr/bin/python3.12", "python3.12 -V"):
+        with pytest.raises(PermissionError):
+            port.host_executable(unsupported)
+    monkeypatch.setattr(
+        NodePluginRuntimePort, "_trusted_system_python", staticmethod(lambda p: False)
+    )
+    with pytest.raises(FileNotFoundError, match="未安装受信任"):
+        port.host_executable(other)
+
+
+def test_host_python_policy_rejects_untrusted_path(tmp_path):
+    executable = tmp_path / "python3.12"
+    executable.write_text("#!/bin/sh")
+    executable.chmod(0o755)
+    assert not NodePluginRuntimePort._trusted_system_python(executable)
+    assert not NodePluginRuntimePort._trusted_system_python(Path("/usr/bin/ls"))
+
+
 def test_existing_mount_is_not_recreated(runtime_port, monkeypatch):
     port, _ = runtime_port
     target = port.ensure_directory("workload", "job-1", "workspace")

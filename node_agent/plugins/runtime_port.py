@@ -1313,9 +1313,36 @@ class NodePluginRuntimePort:
         self._require("runtime.process")
         self._require_capability("process.exec")
         executable = str(name or "").strip()
-        if executable not in {"python", "python3"}:
+        if executable in {"python", "python3"}:
+            return sys.executable
+        if not re.fullmatch(r"python3\.\d{1,2}", executable):
             raise PermissionError(f"宿主解释器未开放: {name}")
-        return sys.executable
+        if executable == f"python{sys.version_info.major}.{sys.version_info.minor}":
+            return sys.executable
+        for directory in (Path("/usr/bin"), Path("/usr/local/bin")):
+            candidate = directory / executable
+            if self._trusted_system_python(candidate):
+                return str(candidate)
+        raise FileNotFoundError(f"宿主未安装受信任的 {executable}")
+
+    @staticmethod
+    def _trusted_system_python(candidate: Path) -> bool:
+        """仅接受固定系统目录中的版本化、管理员拥有的 Python。"""
+        if os.name != "posix" or candidate.parent not in {Path("/usr/bin"), Path("/usr/local/bin")}:
+            return False
+        if not re.fullmatch(r"python3\.\d{1,2}", candidate.name):
+            return False
+        try:
+            target = candidate.resolve(strict=True)
+            if not target.is_file() or not os.access(target, os.X_OK):
+                return False
+            for path in {*candidate.parents, target, *target.parents}:
+                info = path.stat()
+                if info.st_uid != 0 or info.st_mode & (stat_module.S_IWGRP | stat_module.S_IWOTH):
+                    return False
+            return not bool(target.stat().st_mode & (stat_module.S_ISUID | stat_module.S_ISGID))
+        except OSError:
+            return False
 
     async def run_process(
         self,
@@ -2104,6 +2131,9 @@ class NodePluginRuntimePort:
         target = Path(str(executable or "")).expanduser().resolve()
         interpreter = Path(sys.executable).resolve()
         if target == interpreter:
+            return
+        requested = Path(str(executable or ""))
+        if self._trusted_system_python(requested):
             return
         if target == self._root or self._root in target.parents:
             return
