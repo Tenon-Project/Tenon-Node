@@ -248,7 +248,7 @@ async def stream_installer(process, *, installer: str, action: str, context: Map
                 if batch and loop.time() >= deadline:
                     await flush()
                 item = await asyncio.wait_for(queue.get(), max(0.001, deadline - loop.time())) if batch else await queue.get()
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 await flush()
                 continue
             source, data = item
@@ -300,7 +300,7 @@ async def stream_installer(process, *, installer: str, action: str, context: Map
     try:
         try:
             await asyncio.wait_for(asyncio.shield(lifetime), timeout=timeout_seconds)
-        except TimeoutError:
+        except asyncio.TimeoutError:
             timed_out = True
             await terminate(process)
             await asyncio.wait_for(asyncio.shield(lifetime), timeout=30)

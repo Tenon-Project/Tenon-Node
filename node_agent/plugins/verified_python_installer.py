@@ -44,20 +44,62 @@ def validate_requirements(path: Path) -> None:
 def validate_wheel_dependencies(wheel: Path) -> None:
     """A verified archive may still request unverified direct transitive sources."""
     from packaging.requirements import Requirement, InvalidRequirement
+    from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
+    from packaging.version import InvalidVersion, Version
+
+    limit = 4 * 1024 * 1024
     try:
+        distribution, version, _, _ = parse_wheel_filename(wheel.name)
         with zipfile.ZipFile(wheel) as archive:
-            matches = [item for item in archive.infolist() if item.filename.endswith(".dist-info/METADATA")]
-            if len(matches) != 1 or matches[0].file_size > 4 * 1024 * 1024:
+            roots = set()
+            primary = []
+            nested = []
+            metadata_paths = set()
+            for item in archive.infolist():
+                raw = item.orig_filename
+                parts = raw.removesuffix("/").split("/")
+                if (raw != item.filename or "\\" in raw or ":" in parts[0]
+                        or any(part in {"", ".", ".."} for part in parts)):
+                    raise SecurityError("wheel archive member path invalid")
+                if parts[0].endswith(".dist-info"):
+                    roots.add(parts[0])
+                if (len(parts) >= 3 and parts[0].endswith(".data")
+                        and parts[1] in {"purelib", "platlib"} and parts[2].endswith(".dist-info")):
+                    raise SecurityError("wheel metadata cannot relocate into the installation root")
+                if len(parts) < 2 or parts[-1] != "METADATA" or not parts[-2].endswith(".dist-info"):
+                    continue
+                mode = stat.S_IFMT(item.external_attr >> 16)
+                if item.is_dir() or mode not in (0, stat.S_IFREG) or raw in metadata_paths or item.file_size > limit:
+                    raise SecurityError("wheel metadata missing, ambiguous or oversized")
+                metadata_paths.add(raw)
+                (primary if len(parts) == 2 else nested).append(item)
+            if len(roots) != 1 or len(primary) != 1:
                 raise SecurityError("wheel metadata missing, ambiguous or oversized")
-            with archive.open(matches[0]) as stream:
-                payload = stream.read(4 * 1024 * 1024 + 1)
-            if len(payload) > 4 * 1024 * 1024:
+            root = next(iter(roots)).removesuffix(".dist-info")
+            name, separator, root_version = root.rpartition("-")
+            if not separator or canonicalize_name(name) != distribution or Version(root_version) != version:
+                raise SecurityError("wheel metadata identity does not match filename")
+
+            # Only the archive-root distribution is installed by pip; vendored
+            # metadata is package data. Inspect it separately for direct-input
+            # references without treating those files as competing distributions.
+            if sum(item.file_size for item in nested) > 8 * limit:
                 raise SecurityError("wheel metadata exceeds installer bound")
-            metadata = BytesParser(policy=email_policy).parsebytes(payload, headersonly=True)
-            for dependency in metadata.get_all("Requires-Dist", ()):
-                if Requirement(str(dependency)).url is not None:
-                    raise SecurityError("wheel dependency references unverified direct input")
-    except (OSError, zipfile.BadZipFile, InvalidRequirement) as exc:
+            for item in (*primary, *nested):
+                with archive.open(item) as stream:
+                    payload = stream.read(limit + 1)
+                if len(payload) > limit:
+                    raise SecurityError("wheel metadata exceeds installer bound")
+                metadata = BytesParser(policy=email_policy).parsebytes(payload, headersonly=True)
+                if item is primary[0]:
+                    names, versions = metadata.get_all("Name", ()), metadata.get_all("Version", ())
+                    if (metadata.defects or len(names) != 1 or len(versions) != 1
+                            or canonicalize_name(str(names[0])) != distribution or Version(str(versions[0])) != version):
+                        raise SecurityError("wheel metadata identity does not match filename")
+                for dependency in metadata.get_all("Requires-Dist", ()):
+                    if Requirement(str(dependency)).url is not None:
+                        raise SecurityError("wheel dependency references unverified direct input")
+    except (OSError, zipfile.BadZipFile, InvalidRequirement, InvalidWheelFilename, InvalidVersion) as exc:
         raise SecurityError("wheel dependency metadata invalid") from exc
 
 def uv_executable(sha256: str, mode: str) -> str:

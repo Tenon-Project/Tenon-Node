@@ -21,6 +21,7 @@ from node_agent.cli.shared import (
     load_raw_config,
     mask_sensitive,
     resolve_config_path,
+    tomllib,
     toml_scalar_repr,
 )
 
@@ -262,7 +263,6 @@ def cache_profile_set(
     from node_agent.plugins.owner_cache_policy import configured_profiles
     from utils.security import SecurityError
     import json
-    import tomllib
     config_path = resolve_config_path(config)
     raw = _require_config(config_path)
     runtime = dict(raw.get("plugin_runtime") or {})

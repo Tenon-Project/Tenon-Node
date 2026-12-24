@@ -2491,6 +2491,22 @@ class NodePluginRuntimePort:
             raise SecurityError("managed cache executable escapes its resource")
         return resource
 
+    @staticmethod
+    def _systemd_cache_mask_root(scope: Path) -> Path:
+        """Mask private ancestors in the service, never relax their host modes."""
+        protected = {Path("/"), Path("/usr"), Path("/var"), Path("/tmp"), Path("/home"),
+                     Path("/root"), Path("/opt"), Path("/run"), Path("/etc"), Path("/lib"),
+                     Path("/lib64"), Path("/sbin"), Path("/bin"), Path.cwd()}
+        for ancestor in reversed(scope.parents):
+            if ancestor == Path("/"):
+                continue
+            if not ancestor.stat().st_mode & stat_module.S_IXOTH:
+                if (ancestor in protected or ancestor in Path(sys.executable).resolve().parents
+                        or ancestor in Path(__file__).resolve().parents):
+                    raise SecurityError("managed cache has inaccessible system ancestor")
+                return ancestor
+        return scope
+
     def _systemd_data_namespace_args(
         self, executable: str, workload_id: str, cwd: Path, writable_paths: Sequence[Path],
         *, platform_group: str = "",
@@ -2544,10 +2560,10 @@ class NodePluginRuntimePort:
             readonly.append(cache)
         mask_roots = [mask_root]
         if self._cache_policy and mask_root not in self._cache_policy.path.parents:
-            separate = self._cache_policy.path
             if not self._cache_policy.initialize(create=False):
                 raise SecurityError("managed cache cache owner marker missing")
-            if separate == mask_root or separate in mask_root.parents:
+            separate = self._systemd_cache_mask_root(self._cache_policy.path)
+            if separate == mask_root or separate in mask_root.parents or mask_root in separate.parents:
                 raise SecurityError("managed cache cache overlaps private namespace")
             mask_roots.append(separate)
         paths = [*mask_roots, *writable, *readonly]

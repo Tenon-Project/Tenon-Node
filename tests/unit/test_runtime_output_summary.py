@@ -116,6 +116,7 @@ def test_projection_rejects_sibling_workload_symlink(tmp_path):
     (own / "wheelhouse").symlink_to(sibling, target_is_directory=True)
     fake = SimpleNamespace(
         _root=root, _require=lambda *_: None, _require_capability=lambda *_: None,
+        _cache_policy=None,
         _validate_relative=NodePluginRuntimePort._validate_relative,
     )
     fake._resolve = lambda *args: NodePluginRuntimePort._resolve(fake, *args)

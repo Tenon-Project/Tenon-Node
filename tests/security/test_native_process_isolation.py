@@ -9,6 +9,7 @@ import os
 import subprocess
 import shutil
 import sys
+import tempfile
 import types
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -483,6 +484,51 @@ def test_systemd_namespace_masks_private_data_and_binds_only_current_resources(
     with pytest.raises(SecurityError):
         port._systemd_data_namespace_args(str(link / "bin/python"), "job-1", workspace, (workspace,))
     asyncio.run(port.close())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux systemd mount namespace")
+def test_managed_cache_namespace_masks_private_parent_without_host_permission_change(monkeypatch):
+    from node_agent.plugins import owner_cache_policy
+
+    # Private test ancestor only; the parent can be traversed, but the cache
+    # parent's own 0700 is the actual Linux production configuration.
+    base = Path(tempfile.mkdtemp(prefix="tenon-cache-namespace-", dir=Path("/tmp").resolve())).resolve()
+    try:
+        base.chmod(0o755)
+        node = base / "node"
+        runtime = node / "data" / "plugin_runtime"
+        runtime.mkdir(parents=True, mode=0o755)
+        monkeypatch.chdir(node)
+        private = base / "tenon-managed-cache"
+        private.mkdir(mode=0o700)
+        scope = private / "venv"
+        policy = owner_cache_policy.OwnerCachePolicy.from_config("native-owner", {"path": str(scope)}, runtime)
+        port = _port(runtime)
+        port._cache_policy = policy
+        try:
+            owner_cache_policy.lease(policy, "ready-env", "job-1")
+            owner_cache_policy.lease(policy, "other-env", "job-other")
+            executable = scope / "ready-env/bin/python"
+            executable.parent.mkdir(mode=0o755)
+            executable.touch(mode=0o755)
+            (scope / "ready-env").chmod(0o755)
+            workspace = Path(port.ensure_directory("workload", "job-1", "workspace"))
+            args = port._systemd_data_namespace_args(str(executable), "job-1", workspace, (workspace,))
+            assert args[0] == f'--property=TemporaryFileSystem="{node / "data"}":ro,mode=0711 "{private}":ro,mode=0711'
+            assert args[-1] == f'--property=BindReadOnlyPaths="{scope / "ready-env"}"'
+            assert str(scope / "other-env") not in " ".join(args)
+            assert private.stat().st_mode & 0o777 == 0o700
+            assert scope.stat().st_mode & 0o777 == 0o700
+            with pytest.raises(SecurityError, match="not leased"):
+                port._systemd_cache_bind_root(str(executable), "job-other")
+            owner_cache_policy.release(policy, "ready-env", "job-1")
+            with pytest.raises(SecurityError, match="not leased"):
+                port._systemd_cache_bind_root(str(executable), "job-1")
+        finally:
+            asyncio.run(port.close())
+    finally:
+        monkeypatch.chdir(base.parent)
+        shutil.rmtree(base)
 
 
 def test_systemd_control_rejects_unowned_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
