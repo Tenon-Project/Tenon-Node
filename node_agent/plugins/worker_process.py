@@ -106,6 +106,24 @@ class _RemoteRuntimePort:
             "kwargs": dict(kwargs),
         })
 
+    def assert_workload_open(self, workload_id: str) -> None:
+        self._call("assert_workload_open", (workload_id,), {})
+
+    def cache_policy(self) -> dict[str, object]:
+        value = self._call("cache_policy", (), {})
+        if not isinstance(value, dict):
+            raise RuntimeError("invalid managed cache policy response")
+        return value
+
+    def lease_cache(self, workload_id: str, cache_id: str, *, counted: bool = True, discard: bool | None = None, launchable: bool = True) -> bool:
+        return bool(self._call("lease_cache", (workload_id, cache_id), {"counted": counted, "discard": discard, "launchable": launchable}))
+
+    def release_cache(self, workload_id: str, cache_id: str, discard: bool = False) -> None:
+        self._call("release_cache", (workload_id, cache_id, discard), {})
+
+    def publish_cache_ready(self, workload_id: str, cache_id: str, payload: Mapping[str, object]) -> None:
+        self._call("publish_cache_ready", (workload_id, cache_id, dict(payload)), {})
+
     def resolve_path(self, scope: str, resource_id: str, relative_path: str = "") -> str:
         """解析 owner 隔离路径。"""
         return str(self._call("resolve_path", (scope, resource_id, relative_path), {}))
@@ -250,6 +268,18 @@ class _RemoteRuntimePort:
     async def start_process(self, **kwargs: object) -> dict[str, object]:
         """启动一个受管后台进程。"""
         value = self._call("start_process", (), kwargs)
+        return dict(value) if isinstance(value, dict) else {}
+
+    async def start_docker_log_follow(self, workload_id, handle_id, container_id, event_context, outbound_action):
+        value = self._call("start_docker_log_follow", (workload_id, handle_id, container_id, event_context, outbound_action), {})
+        return dict(value) if isinstance(value, dict) else {}
+
+    async def docker_log_follow_status(self, workload_id, handle_id):
+        value = self._call("docker_log_follow_status", (workload_id, handle_id), {})
+        return dict(value) if isinstance(value, dict) else {}
+
+    async def stop_docker_log_follow(self, workload_id, handle_id):
+        value = self._call("stop_docker_log_follow", (workload_id, handle_id), {})
         return dict(value) if isinstance(value, dict) else {}
 
     async def signal_process(self, workload_id: str, pid: int, signal_name: str) -> dict[str, object]:

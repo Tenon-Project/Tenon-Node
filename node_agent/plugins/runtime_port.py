@@ -36,8 +36,16 @@ from node_agent.plugins.device_runtime import (
 )
 from node_agent.plugins.power_runtime import SystemPowerController
 from node_agent.plugins.native_process import LaunchRequest, READY_PREFIX
+from node_agent.plugins.reliable_output import (Execution, ReliableProcessOutput, CHAIN_SEED, chain_step,
+    completed_output_receipt, completed_output_status, existing_output_executions, prune_completed_journal)
+from node_agent.plugins.output_envelope import seal_output, validate_public_key
+from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
+from node_agent.plugins.process_cgroup_resources import read_workload_memory_limit
 from node_agent.plugins.runtime_capabilities import validate_runtime_capabilities
 from node_agent.plugins.runtime_contracts import DeviceEnumerationResult
+from node_agent.plugins import owner_cache_policy as _cache
+from node_agent.plugins import verified_python_installer as _installer
+from node_agent.plugins.installer_output import stream_installer
 from node_agent.plugins.service_runtime import (
     ManagedServiceSupervisor,
     VerifiedArtifactLedger,
@@ -68,6 +76,8 @@ _CRITICAL_RUNTIME_PERMISSIONS = frozenset({
     "runtime.service",
     "runtime.system.power",
     "runtime.user.managed",
+    "runtime.docker.logs",
+    "runtime.artifact.guarded_input",
 })
 
 
@@ -130,6 +140,7 @@ class _TrackedProcess:
     monitor_task: asyncio.Task[None]
     native: bool = False
     systemd_unit: str = ""
+    reliable_output: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +149,7 @@ class _TerminalProcess:
     exit_code: int | None
     finished_at: float | None
     status: str
+    output_receipt: dict[str, object] | None = None
 
 
 class NodePluginRuntimePort:
@@ -184,12 +196,21 @@ class NodePluginRuntimePort:
             tuple(self._permissions),
         ))
         self._root = base_root.joinpath(owner).resolve()
+        settings = dict((config_getter() or {}).get("plugin_runtime", {})) if config_getter else {}
+        self._cache_policy = None
+        if "cache.managed" in self._capabilities:
+            self._cache_policy = _cache.configured_profiles(settings, base_root).get(owner)
+            if self._cache_policy is None:
+                raise SecurityError("signed managed-cache capability requires administrator owner profile")
+            self._cache_policy.initialize(create=True)
+        self._package_installer = _installer.installer_config(settings)
         self._root.mkdir(parents=True, exist_ok=True)
         # 宿主进程以 root 创建目录，插件子进程随后降权到沙箱用户运行。
         # 若不把目录交给沙箱用户，子进程连 venv 都创建不了（实测以 nobody
         # 运行时 python -m venv 报 EPERM，导致 pip 缺失、依赖安装必然失败）。
         self._chown_to_sandbox(self._root)
         self._host_state_dir = base_root.joinpath(".host_state", owner).resolve()
+        self._attempt_fence = WorkloadAttemptFence(self._host_state_dir / "workload_attempts")
         self._dev_root = dev_root
         self._sysfs_root = sysfs_root
         self._platform_name = platform_name
@@ -200,12 +221,21 @@ class NodePluginRuntimePort:
         #: 当前调用栈是否已持有写入租约（长耗时路径持锁期间避免重入）。
         self._holding_lease = False
         self._processes: dict[int, _TrackedProcess] = {}
+        self._foreground_processes: dict[int, tuple[str, asyncio.subprocess.Process]] = {}
         self._terminal_processes: dict[int, _TerminalProcess] = {}
+        self._reliable_outputs: dict[tuple[str, str], ReliableProcessOutput] = {}
+        self._output_reapers: dict[tuple[str, str], asyncio.Task] = {}
+        self._reliable_recovery_started = False
+        self._output_recovery_task = None
+        self._output_admission_lock=asyncio.Lock()
+        self._docker_log_follow = None
+        self._docker_log_lock = asyncio.Lock()
         # 进程 CPU 差分基准：pid -> (累计 CPU 秒, 单调时钟时刻)，仅用于本地计算。
         self._process_cpu_samples: dict[int, tuple[float, float]] = {}
         self._artifact_ledger = VerifiedArtifactLedger(
             owner_root=self._root,
             host_state_dir=self._host_state_dir,
+            cache_root=self._cache_policy.path if self._cache_policy else None,
         )
         self._device_access = DeviceAccessManager(
             plugin_id=owner,
@@ -250,9 +280,21 @@ class NodePluginRuntimePort:
         active: list[str] = []
         for tracked in self._processes.values():
             process = tracked.process
-            if process.returncode is None:
+            if process.returncode is None or (tracked.reliable_output and not tracked.monitor_task.done()):
                 active.append(tracked.workload_id)
+        active.extend(workload for workload, _ in self._foreground_processes.values())
         active.extend(self._service_supervisor.active_workload_ids())
+        return tuple(dict.fromkeys(active))
+
+    def active_storage_workload_ids(self) -> tuple[str, ...]:
+        # Distinguish durable background replay from compute ownership: storage
+        # relocation must drain these journals, cancellation need not wait on ACK.
+        active=list(self.active_workload_ids())
+        active.extend(job for job,_handle in self._reliable_outputs)
+        if self._docker_log_follow is not None:
+            active.extend(self._docker_log_follow.active_workload_ids())
+        from node_agent.plugins.guarded_artifact_input import active_workload_ids as active_inputs
+        active.extend(active_inputs(self._host_state_dir, self._plugin_id))
         return tuple(dict.fromkeys(active))
 
     def reload_data_root(self, new_root: Path) -> None:
@@ -267,14 +309,26 @@ class NodePluginRuntimePort:
         inode，强行切换会让它们的相对路径解析失败。
         """
         target = Path(new_root).resolve()
+        if self._cache_policy:
+            cache = self._cache_policy.path
+            if target == cache or target in cache.parents or cache in target.parents:
+                raise SecurityError("new runtime root overlaps independent managed cache")
         if target == self._root:
             return
+        if self._reliable_outputs or (self._docker_log_follow is not None and self._docker_log_follow.active_workload_ids()):
+            raise SecurityError("close reliable output supervisors before data-root reload")
+        from node_agent.plugins.guarded_artifact_input import active_workload_ids as active_inputs
+        if active_inputs(self._host_state_dir, self._plugin_id):
+            raise SecurityError("close guarded input staging before data-root reload")
+        self._docker_log_follow = None
         target.mkdir(parents=True, exist_ok=True)
         self._chown_to_sandbox(target)
         self._root = target
         self._system_user_service = None
         self._host_state_dir = target.parent.joinpath(".host_state", self._plugin_id).resolve()
-        self._artifact_ledger.update_roots(owner_root=target, host_state_dir=self._host_state_dir)
+        with self._attempt_fence.lock:
+            self._attempt_fence.root = self._host_state_dir / "workload_attempts"
+        self._artifact_ledger.update_roots(owner_root=target, host_state_dir=self._host_state_dir, cache_root=self._cache_policy.path if self._cache_policy else None)
         self._device_access.update_host_state_dir(self._host_state_dir)
         self._service_supervisor.update_roots(owner_root=target, host_state_dir=self._host_state_dir)
         self._power_controller.update_host_state_dir(self._host_state_dir)
@@ -340,7 +394,7 @@ class NodePluginRuntimePort:
         except ImportError:  # pragma: no cover - 旧部署兜底
             return
         # ``self._root`` 已经是 ``<data_root>/<owner>``，不能再拼 owner。
-        resource_root = self._root / scope / resource_id
+        resource_root = self._resolve(scope, resource_id, "")
         if (resource_root / RECLAIM_MARKER_NAME).exists():
             raise StorageError(
                 "RESOURCE_BEING_RECLAIMED",
@@ -382,6 +436,10 @@ class NodePluginRuntimePort:
         # 会绕过 ``_resolve`` 的 scope/ID 校验，越界输入会先把目录建出来
         # 才报错（Codex 第 35 轮 35-02）。
         resource_root = self._resolve(scope, resource_id, "")
+        managed_cache = self._cache_policy is not None and scope == "cache"
+        if managed_cache:
+            # Only existing leased and host-registered resources may be modified.
+            require_existing = True
         marker = resource_root / WRITING_MARKER_NAME
         if require_existing and not resource_root.is_dir():
             raise StorageError(
@@ -407,6 +465,8 @@ class NodePluginRuntimePort:
                             "RESOURCE_NOT_FOUND",
                             f"资源目录不存在: {scope}/{resource_id}",
                         )
+                    if managed_cache and (_cache._entry(resource_root) is None or not _cache._read_lease(resource_root)):
+                        raise SecurityError("managed cache writes require an active lease")
                     self._refuse_if_being_reclaimed(scope, resource_id)
                     marker_inode = self._create_writing_marker(
                         marker, scope, resource_id, resource_root,
@@ -612,6 +672,177 @@ class NodePluginRuntimePort:
             # 沙箱用户不存在时由进程启动阶段另行拒绝，这里不阻塞节点启动。
             return
 
+    def _closed_workload_path(self, workload_id: str) -> Path:
+        job = _cache._validate_job(str(workload_id))
+        root = self._host_state_dir / "closed_workloads"
+        key = hashlib.sha256(job.encode("utf-8")).hexdigest()
+        return root / key
+
+    def assert_workload_open(self, workload_id: str) -> None:
+        self._require_capability("cache.managed")
+        marker = self._closed_workload_path(workload_id)
+        if marker.exists() or marker.is_symlink():
+            raise SecurityError("workload already closed; late action refused")
+
+    def bind_workload_attempt(self, job_id: str, attempt_id: str, generation: int, action: str) -> None:
+        """宿主在验证签名动作后绑定精确派发世代，不向沙箱开放。"""
+        self._require("runtime.workspace")
+        self._require_capability("cache.managed")
+        self._attempt_fence.identity(job_id, attempt_id, generation)
+        with self._attempt_fence.lock:
+            previous = self._attempt_fence.read(job_id)
+            active = job_id in self.active_workload_ids() or self._attempt_fence.foreground_unresolved(job_id)
+            marker = self._closed_workload_path(job_id)
+            if action != "cleanup" and (marker.exists() or marker.is_symlink()):
+                if not (action == "prepare" and previous is not None
+                        and generation > previous[1] and not previous[2] and previous[3]
+                        and not active and not self._resolve("workload", job_id, "").exists()
+                        and not marker.is_symlink()):
+                    self.assert_workload_open(job_id)
+                # Host proof marks the OLD attempt cleaned. Even a crash here
+                # leaves that attempt fenced; only a new signed generation can bind.
+                marker.unlink()
+            self._attempt_fence.bind(job_id, attempt_id, generation, action=action, active=active)
+            if action=="prepare" and "process.reliable_output" in self._capabilities and self._attempt_fence.output_mode(job_id,attempt_id,generation) is None:
+                self._attempt_fence.mark_output_mode(job_id,attempt_id,generation,"none")
+
+    def record_workload_output_request(self, job_id,attempt_id,generation,reliable):
+        if "process.reliable_output" in self._capabilities:
+            self._attempt_fence.mark_output_mode(job_id,attempt_id,generation,"requested" if reliable else "legacy")
+
+    def record_workload_attempt_cleanup(self, job_id: str, attempt_id: str, generation: int) -> dict:
+        with self._attempt_fence.lock:
+            if job_id in self.active_workload_ids() or self._attempt_fence.foreground_unresolved(job_id) or self._resolve("workload", job_id, "").exists():
+                raise SecurityError("workload cleanup proof requires no active resources")
+            if not self._closed_workload_path(job_id).is_file():
+                raise SecurityError("workload cleanup has not closed the host workload")
+            self._attempt_fence.mark_cleaned(job_id, attempt_id, generation)
+            # A positively cleaned attempt that never produced a journal may
+            # release its unused *public* binding. Never delete capture data.
+            proof=self._cleanup_output_proof(job_id,attempt_id,generation) if "process.reliable_output" in self._capabilities else {}
+        # Do not acquire the relocation gate while holding the attempt lock.
+        from node_agent.plugins.guarded_artifact_collect import release_attempt
+        with self._write_lease():
+            self._write_notified()
+            release_attempt(self._host_state_dir, job_id, attempt_id, generation)
+            from node_agent.plugins.guarded_artifact_input import close_bound_attempt
+            if (self._host_state_dir / "guarded_inputs").exists():
+                close_bound_attempt(self._host_state_dir, self._plugin_id,
+                                    self._output_node_uuid(), job_id, attempt_id, generation)
+        if "process.reliable_output" in self._capabilities:
+            with contextlib.suppress(FileNotFoundError):
+                self._release_unused_output_envelope(job_id,attempt_id)
+        return proof
+
+    def _cleanup_output_proof(self,job_id,attempt_id,generation):
+        mode=self._attempt_fence.output_mode(job_id,attempt_id,generation)
+        ident=Execution(self._plugin_id,job_id,attempt_id)
+        token=hashlib.sha256("\0".join(ident.fields()).encode()).hexdigest()
+        journal=self._host_state_dir/"reliable_output"/token
+        completed=completed_output_status(self._host_state_dir,ident)
+        if completed is not None:
+            return {**self._output_receipt_fields(completed),"output_capture_closed":True}
+        active=self._reliable_outputs.get((job_id,attempt_id))
+        if active is not None:
+            receipt=active.status()
+            if receipt.get("capture_closed"):
+                return {**self._output_receipt_fields(receipt),"output_capture_closed":True}
+        if mode in ("none","requested") and not journal.exists() and not journal.is_symlink():
+            # The signed V8 attempt was prepared; durable formal spool
+            # admission is recorded before actual process creation. Exact
+            # cleaned fence + absence of both admission and journal proves
+            # this attempt never admitted a reliable producer.
+            return {"reliable_output":True,"output_capture_closed":True,"output_final_seq":-1,"output_ack_seq":-1,
+                    "output_capture_incomplete":False,"output_no_capture":True,"logs_incomplete":False}
+        return {}  # unknown historical or unresolved journal: no fabricated seal
+
+    def has_workload_attempt(self, job_id: str) -> bool:
+        with self._attempt_fence.lock:
+            return self._attempt_fence.read(job_id) is not None
+
+    async def cancel_workload_attempt(self, job_id: str, attempt_id: str, generation: int) -> dict[str, object]:
+        """仅由受信宿主取消通道调用；停止匹配任务，不清理共享缓存或其他租约。"""
+        self._require("runtime.workspace")
+        self._require("runtime.process")
+        self._require_capability("cache.managed")
+        self._require_capability("process.exec")
+        with self._attempt_fence.lock:
+            self._attempt_fence.request_cancel(job_id, attempt_id, generation,
+                                               active=job_id in self.active_workload_ids())
+            self._mark_workload_closed(job_id)
+        for foreground_workload, process in tuple(self._foreground_processes.values()):
+            if foreground_workload == job_id:
+                await self._terminate_foreground(process)
+        for tracked in tuple(self._processes.values()):
+            if tracked.workload_id == job_id:
+                await self._terminate_tracked_process(tracked)
+        # A surviving durable marker with no in-memory process is deliberately
+        # not interpreted as absence after a Node crash. Never acknowledge it.
+        for _ in range(100):
+            if not self._attempt_fence.foreground_unresolved(job_id):
+                break
+            await asyncio.sleep(0.05)
+        if self._attempt_fence.foreground_unresolved(job_id):
+            raise SecurityError("foreground termination cannot be verified; cleanup remains pending")
+        if os.name == "posix":
+            await asyncio.to_thread(self._system_users.terminate_job_processes, job_id, owner_plugin_id=self._plugin_id)
+        return {"ok": True, "stopped": True, "job_id": job_id,
+                "attempt_id": attempt_id, "attempt_generation": generation}
+
+    def publish_cache_ready(self, workload_id: str, cache_id: str, payload: Mapping[str, object]) -> None:
+        """在取消闸门内发布完成的环境标记，避免失败中断的构建被标 ready。"""
+        self._require("runtime.workspace")
+        self._require_capability("cache.managed")
+        if self._cache_policy is None:
+            raise SecurityError("managed cache policy unavailable")
+        with self._attempt_fence.lock:
+            self.assert_workload_open(workload_id)
+            directory = self._resolve("cache", cache_id, "")
+            if _cache._read_lease(directory) != {workload_id}:
+                raise SecurityError("cache readiness requires exclusive builder lease")
+            self.write_json("cache", cache_id, "runtime.json", payload)
+
+    def _mark_workload_closed(self, workload_id: str) -> None:
+        marker = self._closed_workload_path(workload_id)
+        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if marker.is_symlink():
+            raise SecurityError("invalid workload terminal marker")
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def cache_policy(self) -> dict[str, object]:
+        """Read node-owned cache disposition; no configuration writes by plugin."""
+        self._require("runtime.workspace")
+        self._require_capability("cache.managed")
+        if self._cache_policy is None:
+            raise PermissionError("managed cache policy requires configured owner profile")
+        return {
+            "discard_on_release": self._cache_policy.discard_on_release,
+            "uv_executable": _installer.uv_executable(self._package_installer[1], self._package_installer[0]) if "package.python.offline" in self._capabilities else "",
+        }
+
+    def lease_cache(self, workload_id: str, cache_id: str, *, counted: bool = True, discard: bool | None = None, launchable: bool = True) -> bool:
+        self._require("runtime.workspace")
+        self._require_capability("cache.managed")
+        if self._cache_policy is None:
+            raise PermissionError("managed cache lease requires configured owner profile")
+        self._write_allowed()
+        self.assert_workload_open(workload_id)
+        return _cache.lease(self._cache_policy, cache_id, workload_id, counted=counted, discard=discard, launchable=launchable)
+
+    def release_cache(self, workload_id: str, cache_id: str, discard: bool = False) -> None:
+        self._require("runtime.workspace")
+        self._require_capability("cache.managed")
+        if self._cache_policy is None or not isinstance(discard, bool):
+            raise PermissionError("invalid managed cache release")
+        if workload_id in self.active_workload_ids():
+            raise SecurityError("cannot release managed cache while workload is running")
+        self._write_allowed()
+        _cache.release(self._cache_policy, cache_id, workload_id, discard=discard)
+
     def resolve_path(self, scope: str, resource_id: str, relative_path: str = "") -> str:
         """解析 owner 隔离路径，并拒绝路径穿越。"""
         self._require_capability("workspace")
@@ -761,6 +992,8 @@ class NodePluginRuntimePort:
         # 删掉半边）。删除方同样必须让出并持有写标记。
         with self._resource_write_guard(scope, resource_id):
             target = self._resolve(scope, resource_id, relative_path)
+            if self._cache_policy and scope == "cache" and not relative_path and (target / _cache.LEASE_MARKER_NAME).exists():
+                raise SecurityError("cannot remove a leased managed cache resource")
             self._artifact_ledger.remove_prefix(target)
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
@@ -789,6 +1022,8 @@ class NodePluginRuntimePort:
         """在同一 owner 根内原子移动文件或目录。"""
         self._require("runtime.workspace")
         self._require_capability("workspace")
+        if self._cache_policy and target_scope == "cache" and not target_relative and source_scope != "cache":
+            raise SecurityError("managed cache root can only be replaced from another leased cache")
         self._write_allowed()
         # 两侧都要保护：源在回收目录里会被中途删掉，目标在回收目录里会被
         # 随目录一起清掉。两个资源都要持有写标记。
@@ -873,7 +1108,10 @@ class NodePluginRuntimePort:
             and not target.is_symlink()
             and target == target_root
         ):
-            for marker_name in (WRITING_MARKER_NAME, RECLAIM_MARKER_NAME):
+            marker_names = (WRITING_MARKER_NAME, RECLAIM_MARKER_NAME)
+            if self._cache_policy and target_scope == "cache":
+                marker_names += (_cache.LEASE_MARKER_NAME, _cache._ENTRY_MARKER,)
+            for marker_name in marker_names:
                 marker = target / marker_name
                 if not marker.exists():
                     continue
@@ -1042,15 +1280,83 @@ class NodePluginRuntimePort:
             if owns_session:
                 await session.close()
 
-    async def download_files(self, *, workload_id: str, directory: str, files: list) -> None:
+    def _guarded_input_quota(self, size: int) -> None:
+        from node_agent.services.system_storage.data_root import QuotaGuard
+        runtime = (self._config_getter() or {}).get("plugin_runtime") or {}
+        guard = QuotaGuard(root=self._root.parent,
+                           quota_bytes=int(runtime.get("node_quota_gb") or 0) * 1024 ** 3,
+                           min_free_percent=int(runtime.get("min_free_percent") or 0))
+        total = size + (_cache.managed_bytes(self._cache_policy) if self._cache_policy else 0)
+        if not guard.check(total).get("allowed") or shutil.disk_usage(self._root.parent).free < size:
+            raise SecurityError("guarded input storage quota exceeded")
+
+    def _check_guarded_attempt(self, job, handle, generation, *, bind=False):
+        # Never hold this lock during any chunk/hash/quota IO: cancel_prepare
+        # must acquire it promptly on the Node event loop.
+        with self._attempt_fence.lock:
+            if bind:
+                self.bind_workload_attempt(job, handle, generation, "prepare")
+            bound = self._attempt_fence.read(job)
+            if bound is None or bound[:2] != (handle, generation) or bound[2] or bound[3]:
+                raise SecurityError("guarded input workload attempt is not current")
+            self.assert_workload_open(job)
+
+    def stage_guarded_input(self, action: str, payload: dict, *, managed_attempt: bool) -> dict:
+        self._require("runtime.artifact.guarded_input")
+        self._require_capability("artifact.guarded_input.stage")
+        from node_agent.plugins.guarded_artifact_input import stage_action
+        owner = self._plugin_id
+        def authorize(scope, phase):
+            if managed_attempt:
+                self._check_guarded_attempt(scope["job_id"], scope["exec_handle_id"],
+                                            scope["attempt_generation"], bind=phase == "begin")
+        with self._write_lease():
+            self._write_notified()
+            result = stage_action(self._host_state_dir, owner, self._output_node_uuid(), action, payload,
+                                  quota_check=self._guarded_input_quota, authorize=authorize)
+            if managed_attempt:
+                self._check_guarded_attempt(payload["job_id"], payload["exec_handle_id"], payload["attempt_generation"])
+            return result
+
+    def _promote_guarded_inputs(self, workload_id, target, refs, context):
+        from node_agent.plugins.guarded_artifact_input import promote_inputs, staged_project
+        self._require("runtime.artifact.guarded_input")
+        self._require_capability("artifact.guarded_input.stage")
+        if "cache.managed" not in self._capabilities or not isinstance(context, dict):
+            raise SecurityError("guarded input prepare authority required")
+        handle, generation = context["attempt_id"], context["attempt_generation"]
+        self._check_guarded_attempt(workload_id, handle, generation)
+        node = self._output_node_uuid()
+        project = staged_project(self._host_state_dir, self._plugin_id, node, workload_id, handle, generation)
+        if context.get("project_id") != project:
+            raise SecurityError("guarded input project mismatch")
+        promote_inputs(self._host_state_dir, self._plugin_id, node, workload_id, project,
+                       handle, generation, target, refs, quota_check=self._guarded_input_quota,
+                       authorize=lambda: self._check_guarded_attempt(workload_id,handle,generation))
+        self._check_guarded_attempt(workload_id, handle, generation)
+
+    async def download_files(self, *, workload_id: str, directory: str, files: list, guarded_context=None) -> None:
         self._require("runtime.artifact.download")
         self._require_capability("artifact.download")
         from node_agent.services.workload_files import download_workload_files
 
+        from node_agent.plugins.guarded_artifact_input import split_input_refs
+        legacy, guarded = split_input_refs(files)
+        if guarded and (guarded_context is None or directory != "workspace/inputs"):
+            raise SecurityError("guarded input must be bound to signed workspace prepare")
         base = self._resolve("workload", workload_id, "")
         target = self._resolve("workload", workload_id, directory)
         if base not in target.parents:
             raise SecurityError("工作负载输入目录越界")
+        if guarded:
+            # _resolve follows links for legacy callers; a guarded input is
+            # allowed only at the exact lexical, non-symlink workload path.
+            exact_base = self._root / "workload" / workload_id
+            exact_target = exact_base / "workspace" / "inputs"
+            if base != exact_base or target != exact_target or any(
+                    part.is_symlink() for part in (self._root / "workload", exact_base,
+                                                  exact_base / "workspace", exact_target)):
+                raise SecurityError("guarded input target path changed")
         # 批量下载同样跨越多个 await：租约覆盖整批，切根等待它完成。
         # 租约获取的有限时等待在线程内执行，避免阻塞宿主事件循环。
         lease = self._write_lease()
@@ -1060,10 +1366,12 @@ class NodePluginRuntimePort:
             self._write_notified()
             # 与 download 同因：共享租约挡不住 GC 的单目录回收。
             with self._resource_write_guard("workload", workload_id):
-                await self._check_storage_quota(files)
-                await download_workload_files(
-                    target, files, config_getter=self._config_getter,
-                )
+                if legacy or not guarded:
+                    await self._check_storage_quota(legacy)
+                    await download_workload_files(target, legacy, config_getter=self._config_getter)
+                if guarded:
+                    await asyncio.to_thread(self._promote_guarded_inputs, workload_id, target,
+                                            guarded, guarded_context)
                 for entry in files or []:
                     if isinstance(entry, dict) and entry.get("path") and entry.get("sha256"):
                         self._artifact_ledger.record_file(
@@ -1099,7 +1407,11 @@ class NodePluginRuntimePort:
             quota_bytes=int(runtime_config.get("node_quota_gb") or 0) * 1024 ** 3,
             min_free_percent=int(runtime_config.get("min_free_percent") or 0),
         )
-        decision = guard.check(total)
+        if self._cache_policy:
+            total_with_cache = total + _cache.managed_bytes(self._cache_policy)
+        else:
+            total_with_cache = total
+        decision = guard.check(total_with_cache)
         if not decision.get("allowed"):
             raise SecurityError(
                 f"节点存储配额不足（{decision.get('reason')}），已拒绝下载 {total} 字节"
@@ -1110,9 +1422,68 @@ class NodePluginRuntimePort:
         self._require_capability("artifact.upload")
         from node_agent.services.workload_files import upload_workload_files
 
+        guarded = get_all_actions().get(f"plugin:{self._plugin_id}:collect_chunk")
+        if guarded and guarded.critical and guarded.owner_plugin_id == self._plugin_id:
+            # Opted-in permanent artifacts must never bypass the guarded host
+            # protocol through arbitrary direct PUT. Legacy Tracking event
+            # collection is isolated to its existing ephemeral domain.
+            if directory != "workspace/tb-logs" or type(files) is not list or len(files) > 1:
+                raise SecurityError("direct upload is restricted to tracking event files")
+            for item in files:
+                if type(item) is not dict or type(item.get("path")) is not str or "*" in item["path"] or not item["path"].split("/")[-1].startswith("events.out.tfevents."):
+                    raise SecurityError("direct upload is restricted to tracking event files")
+
         self._resolve("workload", workload_id, "")
         base = self._root / "workload" / workload_id
         return await upload_workload_files(base, files, directory=directory, config_getter=self._config_getter)
+
+    def collect_guarded_artifact(self, action: str, payload: dict) -> dict:
+        """Signed owner-host read; no worker IPC, URL or arbitrary upload target."""
+        self._require("runtime.artifact.upload")
+        self._require_capability("artifact.upload")
+        if action == "collect_manifest" and set(payload) == {"request_id", "expansion_probe"}:
+            from node_agent.plugins.guarded_artifact_collect import EXPANSION_PROTOCOL, supports_expansion
+            if (type(payload["request_id"]) is str and 1 <= len(payload["request_id"]) <= 128
+                    and payload["expansion_probe"] == EXPANSION_PROTOCOL):
+                if not supports_expansion():
+                    return {"expansion":EXPANSION_PROTOCOL,"supported":False,"reason":"platform_unsupported"}
+                return {"expansion": EXPANSION_PROTOCOL, "supported": True}
+            raise SecurityError("invalid guarded artifact capability probe")
+        common = {"request_id", "job_id", "attempt_id", "attempt_generation", "artifact_attempt_id", "transfer_id"}
+        fields = common | ({"directory", "files"} if action == "collect_manifest"
+                           else {"index", "offset", "length", "artifact_envelope_key"})
+        if set(payload) != fields or type(payload["request_id"]) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", payload["request_id"]):
+            raise SecurityError("invalid guarded artifact request")
+        job, handle, generation = payload["job_id"], payload["attempt_id"], payload["attempt_generation"]
+        self._attempt_fence.identity(job, handle, generation)
+        with self._attempt_fence.lock:
+            bound = self._attempt_fence.read(job)
+            if (bound is None or bound[:2] != (handle,generation) or bound[2] or bound[3]
+                    or job in self.active_workload_ids() or self._attempt_fence.foreground_unresolved(job)):
+                raise SecurityError("guarded artifact requires exact stopped current workload")
+            self.assert_workload_open(job)
+        from node_agent.plugins import guarded_artifact_collect as collector
+        args = {key: payload[key] for key in ("job_id", "attempt_id", "attempt_generation", "artifact_attempt_id", "transfer_id")}
+        with self._write_lease():
+            self._write_notified()
+            root = self._resolve("workload", job, "")
+            if action == "collect_manifest":
+                metadata = self.read_json("workload", job, "runtime.json")
+                expected = self._validate_relative(str(metadata.get("working_dir") or "workspace")) + "/outputs"
+                if payload["directory"] != expected:
+                    raise SecurityError("guarded artifact directory differs from workload output root")
+                result = collector.prepare_manifest(self._host_state_dir,root,**args,
+                    directory=payload["directory"],files=payload["files"])
+            elif action == "collect_chunk":
+                result = collector.read_chunk(self._host_state_dir,root,**args,index=payload["index"],
+                    offset=payload["offset"],length=payload["length"])
+            else:
+                raise SecurityError("unsupported guarded artifact action")
+        with self._attempt_fence.lock:
+            current = self._attempt_fence.read(job)
+            if current is None or current[:2] != (handle,generation) or current[2] or current[3]:
+                raise SecurityError("guarded artifact attempt closed during read")
+        return result
 
     def extract_tar(
         self,
@@ -1133,6 +1504,11 @@ class NodePluginRuntimePort:
             source = self._resolve(source_scope, source_id, source_relative)
             target = self._resolve(target_scope, target_id, target_relative)
             target.mkdir(parents=True, exist_ok=True)
+            if self._cache_policy and target_scope == "cache":
+                with tarfile.open(source, "r:*") as archive:
+                    for member in archive.getmembers():
+                        if self._reserved_cache_path(member.name) or ((member.issym() or member.islnk()) and self._reserved_cache_path(member.linkname)):
+                            raise SecurityError("archive contains reserved cache metadata")
             self._extract_tar_into(source, target, allow_links=allow_links)
             self._artifact_ledger.record_extracted_tree(source, target)
 
@@ -1212,6 +1588,12 @@ class NodePluginRuntimePort:
         with self._resource_write_guard(target_scope, target_id):
             source = self._resolve(source_scope, source_id, source_relative)
             target = self._resolve(target_scope, target_id, target_relative)
+            if self._cache_policy and target_scope == "cache":
+                if not target_relative:
+                    raise SecurityError("ZIP may not replace managed cache resource root")
+                with zipfile.ZipFile(source) as archive:
+                    if any(self._reserved_cache_path(entry.filename) for entry in archive.infolist()):
+                        raise SecurityError("archive contains reserved cache metadata")
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = self._unpack_zip_to_staging(source, target.parent)
             try:
@@ -1344,6 +1726,82 @@ class NodePluginRuntimePort:
         except OSError:
             return False
 
+    def _validate_uv_invocation(self, arguments: tuple[str, ...], workload_id: str) -> bool:
+        """Allow only pinned offline wheelhouse install; no arbitrary host uv execution."""
+        if not self._cache_policy:
+            return False
+        executable = _installer.uv_executable(self._package_installer[1], self._package_installer[0]) if "package.python.offline" in self._capabilities else ""
+        if not executable or arguments[0] != executable:
+            return False
+        if len(arguments) < 19 or arguments[1:5] != ("--offline", "--no-config", "--no-python-downloads", "--cache-dir"):
+            raise SecurityError("invalid offline uv invocation")
+        uv_cache = Path(arguments[5])
+        if uv_cache.parent != self._cache_policy.path or not re.fullmatch(r"uv-[a-f0-9]{64}", uv_cache.name):
+            raise SecurityError("uv cache directory out of scope")
+        if uv_cache.is_symlink() or (_cache._entry(uv_cache) or {}).get("launchable", True) or workload_id not in _cache._read_lease(uv_cache):
+            raise SecurityError("uv package cache lease missing")
+        if arguments[6:11] != ("pip", "install", "--link-mode", "hardlink", "--python"):
+            raise SecurityError("uv link mode or command not permitted")
+        python = Path(arguments[11])
+        if self._cache_policy.path not in python.parents:
+            raise SecurityError("uv interpreter must be in own managed cache")
+        env_id = python.relative_to(self._cache_policy.path).parts[0]
+        allowed = {self._resolve("cache", env_id, "bin/python"), self._resolve("cache", env_id, "Scripts/python.exe")}
+        if python not in allowed or workload_id not in _cache._read_lease(self._cache_policy.path / env_id):
+            raise SecurityError("uv interpreter not leased by workload")
+        if arguments[12:15] != ("--only-binary", ":all:", "--no-index") or arguments[-2] != "-r":
+            raise SecurityError("uv must install binary wheels from verified local sources")
+        self._validate_offline_package_sources(arguments[-1], arguments[15:-2], workload_id, uv_cache.name.removeprefix("uv-"))
+        return True
+
+    def _validate_pip_invocation(self, arguments: tuple[str, ...], workload_id: str) -> bool:
+        if not self._cache_policy or "package.python.offline" not in self._capabilities:
+            return False
+        executable = Path(arguments[0])
+        if executable.name.lower() not in {"pip", "pip.exe"} or self._cache_policy.path not in executable.parents:
+            return False
+        self._validate_cache_executable_lease(arguments[0], workload_id)
+        env_id = executable.relative_to(self._cache_policy.path).parts[0]
+        allowed = {self._resolve("cache", env_id, "bin/pip"), self._resolve("cache", env_id, "Scripts/pip.exe")}
+        if executable not in allowed:
+            raise SecurityError("pip launcher is not exact leased interpreter package tool")
+        if len(arguments) < 11 or arguments[1:8] != ("--isolated", "--disable-pip-version-check", "--no-cache-dir", "install", "--only-binary", ":all:", "--no-index") or arguments[-2] != "-r":
+            raise SecurityError("pip must install binary wheels from verified local sources")
+        self._validate_offline_package_sources(arguments[-1], arguments[8:-2], workload_id)
+        return True
+
+    def _validate_offline_package_sources(self, requirements_path: str, links: Sequence[str], workload_id: str, expected_digest: str = "") -> None:
+        workload_root = self._resolve("workload", workload_id, "")
+        requirements = Path(requirements_path)
+        if requirements.resolve() != requirements or workload_root not in requirements.parents or not self._artifact_ledger.is_verified_file(requirements):
+            raise SecurityError("requirements artifact is not verified inside workload")
+        _installer.validate_requirements(requirements)
+        if not links or len(links) % 2:
+            raise SecurityError("offline install requires wheel directories")
+        ledger = self._artifact_ledger._read()
+        wheel_count = 0
+        for index in range(0, len(links), 2):
+            path = Path(links[index + 1])
+            if links[index] != "--find-links" or not path.is_dir() or path.resolve() != path or workload_root not in path.parents:
+                raise SecurityError("find-links directory outside workload")
+            # Installer scans any file in find-links. Reject unexpected artifacts
+            # rather than allow e.g. HTML index links or source tarballs.
+            for wheel in path.iterdir():
+                if wheel.is_dir() and not wheel.is_symlink():
+                    continue
+                if wheel.suffix != ".whl" or wheel.is_symlink():
+                    raise SecurityError("find-links directory contains unapproved artifacts")
+                record = ledger.get(self._artifact_ledger._relative_key(wheel), {})
+                digest = str(record.get("archive_sha256") or "")
+                if not expected_digest:
+                    expected_digest = validate_sha256(digest, "verified archive sha256")
+                if record.get("source") != "extract" or digest != expected_digest or not self._artifact_ledger.is_verified_file(wheel):
+                    raise SecurityError("wheel is not verified for selected package cache")
+                _installer.validate_wheel_dependencies(wheel)
+                wheel_count += 1
+        if not wheel_count:
+            raise SecurityError("offline installer requires verified wheels")
+
     async def run_process(
         self,
         *,
@@ -1356,6 +1814,7 @@ class NodePluginRuntimePort:
         output_context: Mapping[str, object],
         output_summary: bool = False,
         output_projection: Mapping[str, object] | None = None,
+        output_installer_stream: bool = False,
     ) -> dict[str, object]:
         """在受控工作区执行一个有界进程并通过声明 action 回传输出。"""
         self._require("runtime.process")
@@ -1379,6 +1838,7 @@ class NodePluginRuntimePort:
                 output_context=output_context,
                 output_summary=output_summary,
                 output_projection=output_projection,
+                output_installer_stream=output_installer_stream,
             )
         finally:
             self._holding_lease = False
@@ -1396,15 +1856,47 @@ class NodePluginRuntimePort:
         output_context: Mapping[str, object],
         output_summary: bool = False,
         output_projection: Mapping[str, object] | None = None,
+        output_installer_stream: bool = False,
     ) -> dict[str, object]:
         """``run_process`` 的实际实现（调用方已持有写入租约）。"""
         full_output_action = self._outbound_action(output_action)
         arguments = self._validate_argv(argv)
-        self._validate_process_executable(arguments[0])
+        uv_invocation = await asyncio.to_thread(self._validate_uv_invocation, arguments, workload_id)
+        pip_invocation = await asyncio.to_thread(self._validate_pip_invocation, arguments, workload_id) if not uv_invocation else False
+        if not isinstance(output_installer_stream, bool):
+            raise ValueError("output_installer_stream must be boolean")
+        if output_installer_stream and (not (uv_invocation or pip_invocation) or output_summary or output_projection is not None):
+            raise SecurityError("live installer logs require verified offline package invocation")
+        if output_installer_stream:
+            # A generic correlation-only context, never caller-supplied file
+            # paths or arbitrary objects attached to installer output events.
+            if (not isinstance(output_context, Mapping) or len(output_context) > 16
+                    or any(not isinstance(key, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key) is None
+                           or key in {"installer", "stream", "seq", "bytes_b64"}
+                           or (not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) is None)
+                           for key, value in output_context.items())):
+                raise SecurityError("invalid installer output correlation context")
+        if not uv_invocation:
+            self._validate_process_executable(arguments[0])
+            self._validate_cache_executable_lease(arguments[0], workload_id)
         working_directory = self._resolve("workload", workload_id, cwd)
         if not working_directory.is_dir():
             working_directory.mkdir(parents=True, exist_ok=True)
         process_env = self._validate_env(env)
+        if uv_invocation or pip_invocation:
+            if env:
+                raise SecurityError("offline install environment overrides are not permitted")
+            # A verified offline installer has no need for inherited host
+            # credentials/configuration. Isolate its HOME and temporary files
+            # under the owner-controlled workload directory, not host HOME.
+            private_home = self._resolve_no_symlink("workload", workload_id, ".installer-home")
+            private_home.mkdir(mode=0o700, exist_ok=True)
+            scratch = self._resolve_no_symlink("workload", workload_id, ".installer-home/tmp")
+            scratch.mkdir(mode=0o700, exist_ok=True)
+            process_env = {"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                           "HOME": str(private_home), "TMPDIR": str(scratch), "TMP": str(scratch),
+                           "TEMP": str(scratch), "PIP_CONFIG_FILE": os.devnull,
+                           "NO_COLOR": "1", "TERM": "dumb"}
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
             raise ValueError("timeout_seconds 必须是正整数")
         if not isinstance(output_summary, bool):
@@ -1422,34 +1914,100 @@ class NodePluginRuntimePort:
                 # A telemetry projection cannot block the authorized foreground
                 # process. Fall back to numeric counters, never unfiltered text.
                 logging.getLogger(__name__).warning("output projection unavailable: %s", type(exc).__name__)
-        process = await asyncio.create_subprocess_exec(
-            *arguments,
-            cwd=str(working_directory),
-            env=process_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
-        )
-        if output_summary:
-            return await self._summarize_process_output(
-                process, full_output_action, output_context, timeout_seconds, projection)
-        timed_out = False
+        foreground_marker = None
+        if self._cache_policy:
+            with self._attempt_fence.lock:
+                self.assert_workload_open(workload_id)
+                if self._attempt_fence.read(workload_id) is not None:
+                    foreground_marker = self._attempt_fence.begin_foreground(workload_id)
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
-        except asyncio.TimeoutError:
-            timed_out = True
-            process.kill()
-            stdout, stderr = await process.communicate()
-        await self._emit_output(full_output_action, output_context, "stdout", stdout)
-        await self._emit_output(full_output_action, output_context, "stderr", stderr)
-        return {
-            "pid": process.pid,
-            "exit_code": process.returncode,
-            "timed_out": timed_out,
-            # 失败诊断明细：stderr 解码后的尾部。调用方在失败时拼入错误串，
-            # 避免上层只看到退出码（stderr 全文另经 output 动作旁路回传）。
-            "stderr_tail": stderr.decode("utf-8", errors="replace")[-_PROCESS_STDERR_TAIL_BYTES :],
-        }
+            process = await asyncio.create_subprocess_exec(
+                *arguments,
+                cwd=str(working_directory),
+                env=process_env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+            )
+        except (FileNotFoundError, PermissionError):
+            # The subprocess creation API reports a definite exec/cwd failure
+            # and reaps its child. Ambiguous interruption keeps the marker.
+            if foreground_marker is not None:
+                self._attempt_fence.end_foreground(foreground_marker)
+            raise
+        if process.pid is None:
+            raise RuntimeError("foreground process did not return pid")
+        self._foreground_processes[process.pid] = (workload_id, process)
+        try:
+            if self._cache_policy:
+                self.assert_workload_open(workload_id)
+            if output_installer_stream:
+                # Only exact validated offline installer invocations reach this
+                # point. The caller provides no arbitrary process output grant.
+                wheel_names = []
+                for index, arg in enumerate(arguments[:-1]):
+                    if arg == "--find-links":
+                        wheel_names.extend(path.name for path in Path(arguments[index + 1]).glob("*.whl"))
+                secrets = tuple(value for name, value in os.environ.items()
+                                if re.search(r"(?i)token|secret|password|passwd|credential|api.?key|access.?key|authorization|cookie|signature", name))
+                return await stream_installer(
+                    process, installer="uv" if uv_invocation else "pip", action=full_output_action,
+                    context=output_context, send=self._websocket.websocket_send_json,
+                    secret_values=secrets, wheel_names=wheel_names,
+                    private_paths=(str(self._root), str(self._cache_policy.path), str(Path.cwd()), str(Path.home())),
+                    timeout_seconds=timeout_seconds, terminate=self._terminate_foreground,
+                )
+            if output_summary:
+                return await self._summarize_process_output(
+                    process, full_output_action, output_context, timeout_seconds, projection)
+            timed_out = False
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+            except asyncio.TimeoutError:
+                timed_out = True
+                await self._terminate_foreground(process)
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+            await self._emit_output(full_output_action, output_context, "stdout", stdout)
+            await self._emit_output(full_output_action, output_context, "stderr", stderr)
+            return {
+                "pid": process.pid,
+                "exit_code": process.returncode,
+                "timed_out": timed_out,
+                # 失败诊断明细：stderr 解码后的尾部。调用方在失败时拼入错误串，
+                # 避免上层只看到退出码（stderr 全文另经 output 动作旁路回传）。
+                "stderr_tail": stderr.decode("utf-8", errors="replace")[-_PROCESS_STDERR_TAIL_BYTES :],
+            }
+        except BaseException:
+            await self._terminate_foreground(process)
+            raise
+        finally:
+            # Failed termination leaves the in-memory foreground reservation
+            # active and the persistent cache lease pinned for explicit cleanup.
+            if process.returncode is not None:
+                self._foreground_processes.pop(process.pid, None)
+                if foreground_marker is not None:
+                    self._attempt_fence.end_foreground(foreground_marker)
+
+    @staticmethod
+    async def _terminate_foreground(process: asyncio.subprocess.Process) -> None:
+        # A reaped child cannot safely identify a process group. Never signal
+        # a reused PGID; the shared summary guard follows the same ownership rule.
+        if process.returncode is None:
+            try:
+                if os.name == "posix":
+                    owned = os.getpgid(process.pid) == process.pid
+                    if owned and hasattr(os, "waitid"):
+                        try:
+                            owned = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+                        except ChildProcessError:
+                            owned = False
+                    if owned and process.returncode is None:
+                        os.killpg(process.pid, signal_module.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.wait_for(process.wait(), timeout=5)
 
     def _build_output_projection(self, workload_id: str, spec: Mapping[str, object]):
         """Generic literal-prefix and local filename-catalog projection."""
@@ -1544,8 +2102,17 @@ class NodePluginRuntimePort:
             return None
         # Reject credential-shaped content, URLs and escape/control characters.
         if (any(ord(c) < 32 or ord(c) > 126 for c in text)
-                or any(marker in text for marker in ("://", "?", "#", "@", "=", "\\"))):
+                or any(marker in text for marker in ("://", "?", "#", "@", "\\"))):
             return None
+        # uv's exact package event uses ==; don't relax the general secret-like
+        # '=' filter. Only one verified name/version token can be returned.
+        if "=" in text:
+            match = re.fullmatch(r"\+ ([A-Za-z0-9][A-Za-z0-9_.-]{0,63})==([0-9][A-Za-z0-9._+]{0,47})", text)
+            if not match or "+ " not in prefixes:
+                return None
+            key = (match.group(1).replace("_", "-") + "-" + match.group(2)).casefold()
+            token = catalog.get(key)
+            return {"kind": prefixes.index("+ "), "tokens": [token]} if token else None
         for index, prefix in enumerate(prefixes):
             if not text.startswith(prefix):
                 continue
@@ -1730,6 +2297,7 @@ class NodePluginRuntimePort:
         event_context: Mapping[str, object],
         isolation: Mapping[str, object],
         writable_directories: Sequence[str] = (),
+        reliable_output: bool = False,
     ) -> dict[str, object]:
         """在存储写租约和资源互斥内准备隔离目录并登记后台进程。"""
         self._require("runtime.process")
@@ -1744,6 +2312,7 @@ class NodePluginRuntimePort:
                     timeout_seconds=timeout_seconds, output_action=output_action,
                     state_action=state_action, event_context=event_context,
                     isolation=isolation, writable_directories=writable_directories,
+                    reliable_output=reliable_output,
                 )
         finally:
             process_lease.release()
@@ -1761,15 +2330,19 @@ class NodePluginRuntimePort:
         event_context: Mapping[str, object],
         isolation: Mapping[str, object],
         writable_directories: Sequence[str] = (),
+        reliable_output: bool = False,
     ) -> dict[str, object]:
         """启动 owner 管理的后台进程，并异步回传输出和终态。"""
         self._require("runtime.process")
         self._require_capability("process.managed")
         self._require_capability("process.isolation")
+        if self._cache_policy:
+            self.assert_workload_open(workload_id)
         full_output_action = self._outbound_action(output_action)
         full_state_action = self._outbound_action(state_action)
         arguments = self._validate_argv(argv)
         self._validate_process_executable(arguments[0])
+        self._validate_cache_executable_lease(arguments[0], workload_id)
         working_directory = self._resolve("workload", workload_id, cwd)
         if not working_directory.is_dir():
             raise FileNotFoundError(str(working_directory))
@@ -1779,57 +2352,71 @@ class NodePluginRuntimePort:
             raise SecurityError("工作负载可写目录非法")
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
             raise ValueError("timeout_seconds 必须是正整数")
-        native_platform = self._platform_name or sys.platform
-        native = native_platform in {"darwin", "macos", "win32", "windows"}
-        systemd_unit = ""
-        if native:
-            process, process_id = await self._start_native_process(
-                arguments, isolation, working_directory, workload_id, writable, process_env,
-            )
-        else:
-            wrapped_arguments = await asyncio.to_thread(
-                self._restricted_argv, arguments, isolation, working_directory, workload_id, writable,
-            )
-            if wrapped_arguments[0] == "systemd-run":
-                native = True
-                owner_key = hashlib.sha256(f"{self._plugin_id}:{workload_id}".encode()).hexdigest()[:24]
-                systemd_unit = f"sm-workload-{owner_key}-{uuid.uuid4().hex[:12]}.service"
-                separator = wrapped_arguments.index("--")
-                writable_paths = [working_directory]
-                if isolation.get("platform_group"):
-                    home = Path(process_env.get("HOME") or "").resolve()
-                    allowed = self._system_users.home_root(self._plugin_id)
-                    if allowed not in home.parents:
-                        raise SecurityError("managed process HOME is outside its owner")
-                    writable_paths.append(home)
-                read_write_property = "--property=ReadWritePaths=" + " ".join(self._systemd_path(path) for path in writable_paths)
-                namespace = self._systemd_data_namespace_args(
-                    arguments[0], workload_id, working_directory, writable_paths,
-                    platform_group=str(isolation.get("platform_group") or ""),
+        if type(reliable_output) is not bool:
+            raise SecurityError("invalid reliable output mode")
+        output = None
+        if reliable_output:
+            output = await self._open_process_output(workload_id, event_context, full_output_action)
+        try:
+            native_platform = self._platform_name or sys.platform
+            native = native_platform in {"darwin", "macos", "win32", "windows"}
+            systemd_unit = ""
+            if native:
+                if self._cache_policy:
+                    raise SecurityError("managed cache requires equivalent private mount namespace; native fallback denied")
+                process, process_id = await self._start_native_process(
+                    arguments, isolation, working_directory, workload_id, writable, process_env,
                 )
-                command = (
-                    *(argument for argument in wrapped_arguments[:separator] if not argument.startswith("--property=ReadWritePaths=")),
-                    f"--unit={systemd_unit}", read_write_property, *namespace,
-                    "--", *self._native_launcher_argv(),
-                )
-                # systemd 249 不接受 --setenv=NAME；启动器已通过私有 stdin
-                # 收到过滤后的任务环境，无需把任务变量传给宿主 systemd-run。
-                request = self._native_request(arguments, isolation, working_directory, workload_id, process_env)
-                process, process_id = await self._start_launcher(command, request, workload_id, systemd_unit=systemd_unit)
             else:
-                process = await asyncio.create_subprocess_exec(
-                    *wrapped_arguments,
-                    cwd=str(working_directory),
-                    env=process_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                    umask=0o007,
+                wrapped_arguments = await asyncio.to_thread(
+                    self._restricted_argv, arguments, isolation, working_directory, workload_id, writable,
                 )
-                process_id = int(process.pid or 0)
-        if process.pid is None:
-            await self._terminate_process(process)
-            raise RuntimeError("后台进程未返回 pid")
+                if wrapped_arguments[0] == "systemd-run":
+                    native = True
+                    owner_key = hashlib.sha256(f"{self._plugin_id}:{workload_id}".encode()).hexdigest()[:24]
+                    systemd_unit = f"sm-workload-{owner_key}-{uuid.uuid4().hex[:12]}.service"
+                    separator = wrapped_arguments.index("--")
+                    writable_paths = [working_directory]
+                    if isolation.get("platform_group"):
+                        home = Path(process_env.get("HOME") or "").resolve()
+                        allowed = self._system_users.home_root(self._plugin_id)
+                        if allowed not in home.parents:
+                            raise SecurityError("managed process HOME is outside its owner")
+                        writable_paths.append(home)
+                    read_write_property = "--property=ReadWritePaths=" + " ".join(self._systemd_path(path) for path in writable_paths)
+                    namespace = self._systemd_data_namespace_args(
+                        arguments[0], workload_id, working_directory, writable_paths,
+                        platform_group=str(isolation.get("platform_group") or ""),
+                    )
+                    command = (
+                        *(argument for argument in wrapped_arguments[:separator] if not argument.startswith("--property=ReadWritePaths=")),
+                        f"--unit={systemd_unit}", read_write_property, *namespace,
+                        "--", *self._native_launcher_argv(),
+                    )
+                    # systemd 249 不接受 --setenv=NAME；启动器已通过私有 stdin
+                    # 收到过滤后的任务环境，无需把任务变量传给宿主 systemd-run。
+                    request = self._native_request(arguments, isolation, working_directory, workload_id, process_env)
+                    if self._cache_policy:
+                        self.assert_workload_open(workload_id)
+                    process, process_id = await self._start_launcher(command, request, workload_id, systemd_unit=systemd_unit)
+                else:
+                    process = await asyncio.create_subprocess_exec(
+                        *wrapped_arguments,
+                        cwd=str(working_directory),
+                        env=process_env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        start_new_session=True,
+                        umask=0o007,
+                    )
+                    process_id = int(process.pid or 0)
+            if process.pid is None:
+                await self._terminate_process(process)
+                raise RuntimeError("后台进程未返回 pid")
+        except BaseException:
+            if output is not None:
+                await self._retire_process_output(output, incomplete=True)
+            raise
         self._terminal_processes.pop(process_id, None)
         monitor_task = asyncio.create_task(self._monitor_process(
             workload_id=workload_id,
@@ -1841,6 +2428,7 @@ class NodePluginRuntimePort:
             process_id=process_id,
             native=native,
             systemd_unit=systemd_unit,
+            reliable=output,
         ))
         self._processes[process_id] = _TrackedProcess(
             workload_id=workload_id,
@@ -1848,7 +2436,14 @@ class NodePluginRuntimePort:
             monitor_task=monitor_task,
             native=native,
             systemd_unit=systemd_unit,
+            reliable_output=reliable_output,
         )
+        if self._cache_policy:
+            try:
+                self.assert_workload_open(workload_id)
+            except SecurityError:
+                await self._terminate_tracked_process(self._processes[process_id])
+                raise
         return {"pid": process_id, "started_at": time.time()}
 
     @staticmethod
@@ -1868,17 +2463,29 @@ class NodePluginRuntimePort:
                 raise SecurityError("managed mount path must be a real directory")
         return path
 
-    def _systemd_cache_bind_root(self, executable: str) -> Path | None:
-        """定位执行器所属的唯一 cache 资源，只读挂载而非整个 cache。"""
-        scope = self._root / "cache"
+    def _systemd_cache_bind_root(self, executable: str, workload_id: str = "") -> Path | None:
+        """Read-only bind of exact owner cache; Venv must have a job lease."""
         argument = Path(executable)
+        if self._cache_policy:
+            legacy = self._root / "cache"
+            if legacy in argument.parents:
+                raise SecurityError("legacy managed cache is read-only retired data, not a launch source")
+            scope = self._cache_policy.path
+            trusted_root = scope
+        else:
+            scope = self._root / "cache"
+            trusted_root = self._root
         try:
             relative = argument.relative_to(scope)
         except ValueError:
             return None
         if len(relative.parts) < 2 or not _RESOURCE_RE.fullmatch(relative.parts[0]):
             raise SecurityError("managed cache executable path is invalid")
-        resource = self._systemd_exact_directory(scope / relative.parts[0], self._root)
+        if self._cache_policy:
+            _cache._validate_resource(relative.parts[0])
+        resource = self._systemd_exact_directory(scope / relative.parts[0], trusted_root)
+        if self._cache_policy and (not (_cache._entry(resource) or {}).get("launchable") or workload_id not in _cache._read_lease(resource)):
+            raise SecurityError("managed cache cache is not leased to workload")
         target = argument.resolve(strict=True)
         if resource not in target.parents:
             raise SecurityError("managed cache executable escapes its resource")
@@ -1932,17 +2539,25 @@ class NodePluginRuntimePort:
             except SystemUserError as exc:
                 raise SecurityError(str(exc)) from exc
             writable.append(home)
-        cache = self._systemd_cache_bind_root(executable)
+        cache = self._systemd_cache_bind_root(executable, workload_id)
         if cache is not None:
             readonly.append(cache)
-        paths = [mask_root, *writable, *readonly]
-        if any(mask_root not in path.parents for path in [*writable, *readonly]):
+        mask_roots = [mask_root]
+        if self._cache_policy and mask_root not in self._cache_policy.path.parents:
+            separate = self._cache_policy.path
+            if not self._cache_policy.initialize(create=False):
+                raise SecurityError("managed cache cache owner marker missing")
+            if separate == mask_root or separate in mask_root.parents:
+                raise SecurityError("managed cache cache overlaps private namespace")
+            mask_roots.append(separate)
+        paths = [*mask_roots, *writable, *readonly]
+        if any(not any(root in path.parents for root in mask_roots) for path in [*writable, *readonly]):
             raise SecurityError("managed mount path outside private data namespace")
         # systemd 的 bind/临时文件系统属性把冒号解释为源/目标/选项分隔符。
         if any(":" in str(path) or "%" in str(path) for path in paths):
             raise SecurityError("invalid managed systemd namespace path")
         output = [
-            "--property=TemporaryFileSystem=" + self._systemd_path(mask_root) + ":ro,mode=0711",
+            "--property=TemporaryFileSystem=" + " ".join(self._systemd_path(root) + ":ro,mode=0711" for root in mask_roots),
             "--property=BindPaths=" + " ".join(self._systemd_path(path) for path in writable),
         ]
         if readonly:
@@ -2130,7 +2745,7 @@ class NodePluginRuntimePort:
                 "exit_code": None if running else tracked.process.returncode,
                 "finished_at": terminal.finished_at if terminal is not None and terminal.workload_id == str(workload_id) else None,
             }
-            result.update(await asyncio.to_thread(self._sample_process_resources, int(pid)) if running else {
+            result.update(await asyncio.to_thread(self._sample_process_resources, int(pid), tracked.systemd_unit) if running else {
                 "cpu_usage_pct": None,
                 "memory_used_bytes": None,
                 "memory_limit_bytes": None,
@@ -2145,6 +2760,7 @@ class NodePluginRuntimePort:
                 "status": terminal.status,
                 "exit_code": terminal.exit_code,
                 "finished_at": terminal.finished_at,
+                **(terminal.output_receipt or {}),
                 "cpu_usage_pct": None,
                 "memory_used_bytes": None,
                 "memory_limit_bytes": None,
@@ -2169,11 +2785,26 @@ class NodePluginRuntimePort:
         self._require("runtime.workspace")
         self._require_capability("workspace")
         normalized_id = str(workload_id or "").strip()
+        if self._cache_policy:
+            with self._attempt_fence.lock:
+                self._mark_workload_closed(normalized_id)
+        for pid, (foreground_workload, process) in tuple(self._foreground_processes.items()):
+            if foreground_workload != normalized_id:
+                continue
+            await self._terminate_foreground(process)
+            self._foreground_processes.pop(pid, None)
         for process_id, tracked in tuple(self._processes.items()):
             if tracked.workload_id != normalized_id:
                 continue
             await self._terminate_tracked_process(tracked)
-            tracked.monitor_task.cancel()
+            if tracked.reliable_output:
+                try:
+                    await asyncio.wait_for(asyncio.shield(tracked.monitor_task), timeout=65)
+                except Exception:
+                    tracked.monitor_task.cancel()
+                    await asyncio.gather(tracked.monitor_task, return_exceptions=True)
+            else:
+                tracked.monitor_task.cancel()
             self._processes.pop(process_id, None)
             # 丢弃 CPU 差分基准，避免同一 PID 被新工作负载复用时给出错误速率。
             self._process_cpu_samples.pop(process_id, None)
@@ -2181,6 +2812,11 @@ class NodePluginRuntimePort:
             if terminal.workload_id == normalized_id:
                 self._terminal_processes.pop(process_id, None)
                 self._process_cpu_samples.pop(process_id, None)
+        if self._cache_policy and self._attempt_fence.read(normalized_id) is not None:
+            if self._attempt_fence.foreground_unresolved(normalized_id):
+                raise SecurityError("unresolved foreground ownership prevents workload cleanup")
+            if os.name == "posix":
+                await asyncio.to_thread(self._system_users.terminate_job_processes, normalized_id, owner_plugin_id=self._plugin_id)
         workload_root = self._resolve("workload", normalized_id, "")
         retained: list[str] = []
         if workload_root.exists():
@@ -2227,6 +2863,8 @@ class NodePluginRuntimePort:
                         raise
                     # 检查到入锁之间被 GC 删掉了：清理目标已不存在，按成功处理。
                     await asyncio.to_thread(self._cleanup_workload_user, normalized_id)
+                    if self._cache_policy:
+                        await asyncio.to_thread(_cache.release_job, self._cache_policy, normalized_id)
                     return {
                         "workload_id": normalized_id,
                         "retained_paths": tuple(retained),
@@ -2250,6 +2888,8 @@ class NodePluginRuntimePort:
                 self._artifact_ledger.remove_prefix(workload_root)
                 shutil.rmtree(workload_root)
         await asyncio.to_thread(self._cleanup_workload_user, normalized_id)
+        if self._cache_policy:
+            await asyncio.to_thread(_cache.release_job, self._cache_policy, normalized_id)
         if not workload_root.exists():
             from node_agent.services.system_storage.data_root import (
                 release_resource_lock_file,
@@ -2423,11 +3063,29 @@ class NodePluginRuntimePort:
 
     async def close(self, *, stop_managed_services: bool = True) -> None:
         """关闭 Port 自有资源。"""
+        for pid, (_job, process) in tuple(self._foreground_processes.items()):
+            with contextlib.suppress(Exception):
+                await self._terminate_foreground(process)
+                self._foreground_processes.pop(pid, None)
         for process_id, tracked in tuple(self._processes.items()):
             with contextlib.suppress(Exception):
                 await self._terminate_tracked_process(tracked)
             tracked.monitor_task.cancel()
+            if tracked.reliable_output:
+                await asyncio.gather(tracked.monitor_task, return_exceptions=True)
             self._processes.pop(process_id, None)
+        if self._output_recovery_task is not None:
+            self._output_recovery_task.cancel()
+            await asyncio.gather(self._output_recovery_task,return_exceptions=True)
+        for task in tuple(self._output_reapers.values()):
+            task.cancel()
+        if self._output_reapers:
+            await asyncio.gather(*tuple(self._output_reapers.values()), return_exceptions=True)
+        for output in tuple(self._reliable_outputs.values()):
+            await output.close_preserving_journal()
+        if self._docker_log_follow is not None:
+            await self._docker_log_follow.close()
+            self._docker_log_follow = None
         self._terminal_processes.clear()
         await self._service_supervisor.close(stop_processes=stop_managed_services)
         await self._power_controller.close()
@@ -2440,18 +3098,41 @@ class NodePluginRuntimePort:
         if not _RESOURCE_RE.fullmatch(normalized_id) or normalized_id in {".", ".."} or ".." in normalized_id:
             raise SecurityError(f"运行时资源 ID 非法: {resource_id!r}")
         relative = self._validate_relative(relative_path)
-        base = self._root.joinpath(normalized_scope, normalized_id).resolve()
+        if self._cache_policy and normalized_scope == "cache":
+            _cache._validate_resource(normalized_id)
+            if self._reserved_cache_path(relative):
+                raise SecurityError("reserved managed cache metadata path")
+            root = self._cache_policy.path
+            if not self._cache_policy.initialize(create=False):
+                raise SecurityError("managed cache owner marker missing")
+            scope_root = root
+            if (scope_root / normalized_id).is_symlink():
+                raise SecurityError("managed cache resource cannot be a symlink")
+        else:
+            root = self._root
+            scope_root = root / normalized_scope
+        base = scope_root.joinpath(normalized_id).resolve()
         target = base.joinpath(relative).resolve() if relative else base
-        if target != self._root and self._root not in target.parents:
+        if self._cache_policy and normalized_scope == "cache":
+            if base.exists() and _cache._entry(base) is None:
+                raise SecurityError("managed cache entry is not registered")
+            if base in target.parents and self._reserved_cache_path(target.relative_to(base).as_posix()):
+                raise SecurityError("reserved managed cache metadata path")
+        if root not in target.parents or (self._cache_policy and normalized_scope == "cache" and target != base and base not in target.parents):
             raise SecurityError(f"运行时路径越界: {relative_path!r}")
         return target
+
+    @staticmethod
+    def _reserved_cache_path(relative: str) -> bool:
+        return any(part in {".lease", ".writing", ".reclaiming", _cache._ENTRY_MARKER}
+                   or part.startswith((".mutex-", ".lease-tmp-")) for part in Path(relative).parts)
 
     def _resolve_no_symlink(self, scope: str, resource_id: str, relative: str) -> Path:
         """解析工作区相对路径并拒绝任何符号链接跳转。"""
         target = self._resolve(scope, resource_id, relative)
         normalized_scope = str(scope or "").strip()
         normalized_id = str(resource_id or "").strip()
-        scope_dir = self._root.joinpath(normalized_scope)
+        scope_dir = self._cache_policy.path if self._cache_policy and normalized_scope == "cache" else self._root.joinpath(normalized_scope)
         raw_base = scope_dir.joinpath(normalized_id)
         if scope_dir.is_symlink() or raw_base.is_symlink():
             raise SecurityError(f"运行时路径不允许符号链接: {relative!r}")
@@ -2519,6 +3200,20 @@ class NodePluginRuntimePort:
             raise PermissionError(f"节点插件 {self._plugin_id} 未声明回传 action: {short_name}")
         return full_action
 
+    def _validate_cache_executable_lease(self, executable: str, workload_id: str) -> None:
+        if not self._cache_policy:
+            return
+        self.assert_workload_open(workload_id)
+        argument = Path(executable).resolve()
+        if (self._root / "cache") in argument.parents:
+            raise SecurityError("retired legacy cache is not a launch source")
+        if self._cache_policy.path not in argument.parents:
+            return
+        cache_id = argument.relative_to(self._cache_policy.path).parts[0]
+        cache = self._cache_policy.path / _cache._validate_resource(cache_id)
+        if not (_cache._entry(cache) or {}).get("launchable") or workload_id not in _cache._read_lease(cache):
+            raise SecurityError("managed cache executable is not leased by workload")
+
     def _validate_process_executable(self, executable: str) -> None:
         """只允许当前解释器或 owner 根目录内的可执行文件。"""
         target = Path(str(executable or "")).expanduser().resolve()
@@ -2530,6 +3225,10 @@ class NodePluginRuntimePort:
             return
         if target == self._root or self._root in target.parents:
             return
+        if self._cache_policy and self._cache_policy.path in target.parents:
+            resource = target.relative_to(self._cache_policy.path).parts[0]
+            if _cache._RESOURCE.fullmatch(resource):
+                return
         raise PermissionError(f"插件进程可执行文件不在受控范围: {executable}")
 
     @staticmethod
@@ -2572,6 +3271,392 @@ class NodePluginRuntimePort:
             })
             await self._websocket.websocket_send_json({"action": full_action, "data": data})
 
+    def _output_node_uuid(self):
+        config = self._config_getter() if self._config_getter else {}
+        server = config.get("server") if isinstance(config, dict) else None
+        node_uuid = server.get("node_uuid") if isinstance(server, dict) else None
+        try:
+            if type(node_uuid) is not str or str(uuid.UUID(node_uuid)) != node_uuid:
+                raise ValueError()
+        except (ValueError,TypeError):
+            raise SecurityError("reliable output node identity unavailable") from None
+        return node_uuid
+
+    def _output_key_path(self, workload_id, handle, *, create=False):
+        if (type(workload_id) is not str or type(handle) is not str
+                or not re.fullmatch(r"dispatch-[0-9a-f]{64}", handle)):
+            raise SecurityError("invalid reliable output identity")
+        try:
+            if str(uuid.UUID(workload_id)) != workload_id:
+                raise ValueError()
+        except (TypeError,ValueError):
+            raise SecurityError("invalid reliable output identity") from None
+        root = self._host_state_dir / "output_envelopes"
+        if create:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = root.lstat()
+        if (not stat_module.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat_module.S_IMODE(info.st_mode) != 0o700):
+            raise SecurityError("unsafe reliable output envelope directory")
+        return root / hashlib.sha256(f"{self._plugin_id}\0{workload_id}\0{handle}".encode()).hexdigest()
+
+    def _read_output_envelope_key(self, workload_id, handle):
+        path = self._output_key_path(workload_id,handle)
+        fd = os.open(path, os.O_RDONLY | getattr(os,"O_NOFOLLOW",0))
+        try:
+            info=os.fstat(fd)
+            if (not stat_module.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                    or stat_module.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1):
+                raise SecurityError("unsafe reliable output envelope binding")
+            data=json.loads(os.read(fd,2048))
+            if (type(data) is not dict or set(data)!={"owner","job_id","handle","node_uuid","public_key"}
+                    or data["owner"]!=self._plugin_id or data["job_id"]!=workload_id or data["handle"]!=handle
+                    or data["node_uuid"]!=self._output_node_uuid()):
+                raise SecurityError("reliable output envelope binding mismatch")
+            return validate_public_key(data["public_key"])
+        finally:
+            os.close(fd)
+
+    def bind_output_envelope(self, workload_id, handle, public_key):
+        if "process.reliable_output" in self._capabilities:
+            self._require("runtime.process")
+        elif "docker.logs.follow" in self._capabilities:
+            self._require_docker_follow()
+        else:
+            raise SecurityError("reliable output envelope capability missing")
+        validate_public_key(public_key)
+        with self._write_lease():
+            self._write_allowed()
+            path=self._output_key_path(workload_id,handle,create=True)
+            # Public-only bindings are bounded and permanently associated with one
+            # execution handle. Never overwrite on retry or key rotation.
+            if path.exists():
+                if self._read_output_envelope_key(workload_id,handle)!=public_key:
+                    raise SecurityError("reliable output public key changed")
+                return
+            from itertools import islice
+            if len(tuple(islice(path.parent.iterdir(),33)))>=32:
+                raise SecurityError("reliable output envelope capacity reached")
+            payload=json.dumps({"owner":self._plugin_id,"job_id":workload_id,"handle":handle,
+                 "node_uuid":self._output_node_uuid(),"public_key":public_key},sort_keys=True,separators=(",",":")).encode("ascii")
+            try:
+                fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
+            except FileExistsError:
+                if self._read_output_envelope_key(workload_id,handle)!=public_key:
+                    raise SecurityError("reliable output public key changed")
+                return
+            try:
+                if os.write(fd,payload)!=len(payload):
+                    raise SecurityError("reliable output public binding write incomplete")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            descriptor=os.open(path.parent,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    def _release_unused_output_envelope(self, workload_id,handle):
+        identity=Execution(self._plugin_id,workload_id,handle)
+        token=hashlib.sha256("\0".join(identity.fields()).encode()).hexdigest()
+        journal=self._host_state_dir/"reliable_output"/token
+        if journal.exists() or journal.is_symlink():
+            return
+        with self._write_lease():
+            self._write_allowed()
+            path=self._output_key_path(workload_id,handle)
+            self._read_output_envelope_key(workload_id,handle)
+            path.unlink()
+
+    def _release_output_envelope(self, workload_id, handle):
+        # Only a durable final receipt allows release of the public binding.
+        identity=Execution(self._plugin_id,workload_id,handle)
+        if completed_output_receipt(self._host_state_dir,identity) is None:
+            return
+        with self._write_lease():
+            self._write_allowed()
+            path=self._output_key_path(workload_id,handle)
+            self._read_output_envelope_key(workload_id,handle)
+            path.unlink(missing_ok=True)
+
+    async def _emit_reliable_output(self, action: str, payload: dict[str, object]) -> None:
+        key = await asyncio.to_thread(self._read_output_envelope_key,payload["job_id"],payload["request_id"])
+        envelope = await asyncio.to_thread(seal_output, self._output_node_uuid(), action, payload, key)
+        await self._websocket.websocket_send_json({"action": action, "data": envelope})
+
+    async def _open_process_output(self, workload_id, context, action):
+        async with self._output_admission_lock:
+            return await self._open_process_output_locked(workload_id,context,action)
+
+    async def _open_process_output_locked(self, workload_id, context, action):
+        self._require("runtime.process")
+        self._require_capability("process.reliable_output")
+        spec = get_all_actions().get(action)
+        if (not spec or not spec.critical or spec.direction != "node_to_panel"
+                or spec.owner_plugin_id != self._plugin_id
+                or action != f"plugin:{self._plugin_id}:output_frame"):
+            raise SecurityError("reliable output requires a declared critical owner event")
+        handle = context.get("request_id")
+        if (type(handle) is not str or not _RESOURCE_RE.fullmatch(handle)
+                or context.get("job_id") != workload_id or context.get("phase") != "launch"):
+            raise SecurityError("managed output execution binding mismatch")
+        with self._attempt_fence.lock:
+            bound = self._attempt_fence.read(workload_id)
+            if not bound or bound[0] != handle or bound[2] or bound[3]:
+                raise SecurityError("reliable process output is not bound to current open host attempt")
+        await asyncio.to_thread(self._read_output_envelope_key, workload_id, handle)
+        if (workload_id, handle) in self._reliable_outputs:
+            raise SecurityError("reliable output already owns this execution")
+        output = await ReliableProcessOutput.open(
+            self._host_state_dir, Execution(self._plugin_id, workload_id, handle),
+            outbound_action=action, emit=self._emit_reliable_output, write_gate=self._write_allowed,
+            write_lease=self._write_lease,
+        )
+        if output.status()["capture_closed"] or output.capture_checkpoint()[0] != 0:
+            self._reliable_outputs[(workload_id, handle)] = output
+            await output.finish_capture(incomplete=not output.status()["capture_closed"], timeout_seconds=0)
+            self._schedule_output_replay(output)
+            raise SecurityError("reliable output execution already captured")
+        self._reliable_outputs[(workload_id,handle)] = output
+        try:
+            with self._attempt_fence.lock:
+                bound=self._attempt_fence.read(workload_id)
+                if not bound or bound[0]!=handle:
+                    raise SecurityError("reliable output admission attempt changed")
+                self._attempt_fence.mark_output_mode(workload_id,handle,bound[1],"admitted")
+        except BaseException:
+            await self._retire_process_output(output,incomplete=True)
+            raise
+        return output
+
+    async def ack_reliable_output(self, workload_id, handle_id, through_seq):
+        if "docker.logs.follow" in self._capabilities and "process.reliable_output" not in self._capabilities:
+            return await self.ack_docker_log_output(workload_id, handle_id, through_seq)
+        self._require("runtime.process")
+        self._require_capability("process.reliable_output")
+        if (type(workload_id) is not str or not _RESOURCE_RE.fullmatch(workload_id)
+                or type(handle_id) is not str or not _RESOURCE_RE.fullmatch(handle_id)
+                or type(through_seq) is not int or through_seq < 0):
+            raise SecurityError("invalid reliable output acknowledgement")
+        completed=await asyncio.to_thread(completed_output_receipt,self._host_state_dir,
+            Execution(self._plugin_id,workload_id,handle_id))
+        if completed is not None:
+            if through_seq<=completed:
+                return {"ack_global_seq":completed}
+            raise SecurityError("acknowledgement exceeds completed execution")
+        output = self._reliable_outputs.get((workload_id, handle_id))
+        with self._attempt_fence.lock:
+            bound = self._attempt_fence.read(workload_id)
+            if not bound or bound[0] != handle_id:
+                # Only a root-owned *closed* prior execution can receive
+                # late durable ACK. A signed Panel ACK proves historical Core
+                # receipt; never re-open old producer or accept unknown scope.
+                if output is None or not output.status().get("capture_closed"):
+                    raise SecurityError("stale reliable output acknowledgement")
+        if output is None:
+            ack = await asyncio.to_thread(completed_output_receipt, self._host_state_dir,
+                Execution(self._plugin_id, workload_id, handle_id))
+            if ack is not None and through_seq <= ack:
+                return {"ack_global_seq": ack}
+            raise SecurityError("unrecognized reliable output execution")
+        acknowledged = await output.acknowledge(through_seq)
+        return {"ack_global_seq": acknowledged}
+
+    def _require_docker_follow(self):
+        self._require("runtime.docker.logs")
+        self._require_capability("docker.logs.follow")
+        if not self._safe_enabled("docker_manager", False):
+            raise SecurityError("Docker log capture disabled by node administrator")
+
+    async def _docker_follow_manager(self):
+        self._require_docker_follow()
+        async with self._docker_log_lock:
+            if self._docker_log_follow is None:
+                from node_agent.plugins.docker_log_follow import DockerLogFollowManager
+                from node_agent.services.docker import DockerService
+                config = self._config_getter() if self._config_getter else {}
+                server = config.get("server") if isinstance(config, dict) else None
+                node_uuid = server.get("node_uuid") if isinstance(server, dict) else None
+                if not node_uuid:
+                    raise SecurityError("authenticated node identity unavailable")
+                service = DockerService(ws=None)
+                api = await asyncio.to_thread(service._api)
+                async def make_spool(binding, directory, context, action):
+                    return await ReliableProcessOutput.open(
+                        self._host_state_dir, Execution(self._plugin_id, binding.job_id, binding.exec_handle_id),
+                        outbound_action=action, emit=self._emit_reliable_output,
+                        write_gate=self._write_allowed, write_lease=self._write_lease,
+                    )
+                self._docker_log_follow = DockerLogFollowManager(
+                    api, node_uuid=node_uuid, private_root=self._host_state_dir / "docker_log_follow",
+                    make_spool=make_spool, chain_seed=CHAIN_SEED, chain_step=chain_step,
+                )
+            return self._docker_log_follow
+
+    async def start_docker_log_follow(self, workload_id, handle_id, container_id, event_context, outbound_action):
+        self._require_docker_follow()
+        if type(event_context) is not dict or set(event_context) != {"project_id"}:
+            raise SecurityError("invalid Docker follow event context")
+        action = self._outbound_action(outbound_action)
+        spec = get_all_actions().get(action)
+        if not spec or not spec.critical or spec.direction != "node_to_panel" or action != f"plugin:{self._plugin_id}:output_frame":
+            raise SecurityError("Docker capture requires a critical owner action")
+        await asyncio.to_thread(self._read_output_envelope_key,workload_id,handle_id)
+        manager = await self._docker_follow_manager()
+        try:
+            return await manager.start(workload_id, handle_id, container_id, event_context, action)
+        except Exception:
+            # Failed inspect/admission with no journal cannot consume the
+            # public-key quota. If a journal exists, retain and recover it.
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._release_unused_output_envelope,workload_id,handle_id)
+            raise
+
+    async def ack_docker_log_output(self, workload_id, handle_id, through_seq):
+        self._require_docker_follow()
+        if type(through_seq) is not int or through_seq < 0:
+            raise SecurityError("invalid Docker output acknowledgment")
+        completed=await asyncio.to_thread(completed_output_receipt,self._host_state_dir,
+            Execution(self._plugin_id,workload_id,handle_id))
+        if completed is not None and through_seq <= completed:
+            return {"ack_seq":completed,"acknowledged":True}
+        if self._docker_log_follow is None:
+            raise SecurityError("unknown Docker output execution")
+        return await self._docker_log_follow.ack(workload_id, handle_id, through_seq)
+
+    async def docker_log_follow_status(self, workload_id, handle_id):
+        self._require_docker_follow()
+        manager = await self._docker_follow_manager()
+        return await manager.status(workload_id, handle_id)
+
+    async def stop_docker_log_follow(self, workload_id, handle_id):
+        self._require_docker_follow()
+        manager = await self._docker_follow_manager()
+        result = await manager.stop(workload_id, handle_id)
+        if result.get("released"):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._release_output_envelope,workload_id,handle_id)
+        return result
+
+    def schedule_reliable_output_recovery(self):
+        if "process.reliable_output" not in self._capabilities or self._reliable_recovery_started:
+            return
+        if self._output_recovery_task is None or self._output_recovery_task.done():
+            self._output_recovery_task = asyncio.create_task(self.recover_process_output())
+
+    async def recover_process_output(self):
+        if self._reliable_recovery_started:
+            return
+        self._reliable_recovery_started=True
+        try:
+            identities=await asyncio.to_thread(existing_output_executions,self._host_state_dir,self._plugin_id)
+            action=self._outbound_action("output_frame")
+            spec=get_all_actions().get(action)
+            if not spec or not spec.critical or spec.direction!="node_to_panel":
+                raise SecurityError("invalid reliable output recovery action")
+            for identity in identities:
+                try:
+                    async with self._output_admission_lock:
+                        key=identity.job,identity.handle
+                        with self._attempt_fence.lock:
+                            bound=self._attempt_fence.read(identity.job)
+                        current=bool(bound and bound[0]==identity.handle)
+                        if key in self._reliable_outputs:
+                            continue
+                        if await asyncio.to_thread(completed_output_receipt,self._host_state_dir,identity) is not None:
+                            def prune():
+                                with self._write_lease():
+                                    self._write_allowed()
+                                    prune_completed_journal(self._host_state_dir,identity)
+                            await asyncio.to_thread(prune)
+                            with contextlib.suppress(Exception):
+                                await asyncio.to_thread(self._release_output_envelope,*key)
+                            continue
+                        await asyncio.to_thread(self._read_output_envelope_key,*key)
+                        output=await ReliableProcessOutput.open(self._host_state_dir,identity,outbound_action=action,
+                            emit=self._emit_reliable_output,write_gate=self._write_allowed,write_lease=self._write_lease,
+                            start_delivery=False)
+                        if not current and not output.status()["capture_closed"]:
+                            # Unknown old capture has no final proof; retain private
+                            # journal without claiming or appending to another attempt.
+                            await output.close_preserving_journal()
+                            continue
+                        self._reliable_outputs[key]=output
+                        if not output.status()["capture_closed"]:
+                            await output.finish_capture(incomplete=True,timeout_seconds=0)
+                        output.start_delivery()
+                        self._schedule_output_replay(output)
+                except Exception:
+                    logging.getLogger(__name__).warning("one reliable output recovery journal unavailable; retained")
+                    continue
+        except Exception:
+            self._reliable_recovery_started=False
+            logging.getLogger(__name__).warning("reliable output recovery deferred; encrypted journal retained")
+
+    def _schedule_output_replay(self, output):
+        key = output.identity.job, output.identity.handle
+        if key in self._output_reapers:
+            return
+        async def drain():
+            try:
+                closed_at=output.status().get("capture_closed_at",0)
+                remaining=max(0,closed_at+7*24*3600-time.time()) if closed_at else 7*24*3600
+                receipt = await output.finish_capture(timeout_seconds=remaining)
+                if receipt["ack_seq"] == receipt["final_seq"]:
+                    await output.cleanup_if_acked()
+                    await asyncio.to_thread(self._release_output_envelope,*key)
+                else:
+                    # Auditable bounded retention. Do not delete any unacknowledged bytes.
+                    logging.getLogger(__name__).warning("reliable output retention expired with unacknowledged frames")
+                    await output.close_preserving_journal()
+            except asyncio.CancelledError:
+                await output.close_preserving_journal()
+                raise
+            except Exception:
+                logging.getLogger(__name__).warning("reliable output replay halted; encrypted journal retained")
+                await output.close_preserving_journal()
+            finally:
+                self._output_reapers.pop(key, None)
+                self._reliable_outputs.pop(key, None)
+        self._output_reapers[key] = asyncio.create_task(drain())
+
+    async def _retire_process_output(self, output, *, incomplete=False):
+        result = await output.finish_capture(incomplete=incomplete, timeout_seconds=0)
+        if result["ack_seq"] >= result["final_seq"]:
+            await output.cleanup_if_acked()
+            await asyncio.to_thread(self._release_output_envelope, output.identity.job, output.identity.handle)
+            self._reliable_outputs.pop((output.identity.job, output.identity.handle), None)
+        else:
+            self._schedule_output_replay(output)
+        return result
+
+    async def _capture_reliable_process_output(self, process, output):
+        async def forward(stream, reader):
+            pending = b""
+            while chunk := await reader.read(_OUTPUT_CHUNK_BYTES - len(pending)):
+                chunk = pending + chunk
+                pending = b""
+                for pos in range(max(0, len(chunk) - 3), len(chunk)):
+                    first = chunk[pos]
+                    width = 2 if 0xC2 <= first <= 0xDF else 3 if 0xE0 <= first <= 0xEF else 4 if 0xF0 <= first <= 0xF4 else 0
+                    if width and len(chunk) - pos < width and all(0x80 <= v <= 0xBF for v in chunk[pos+1:]):
+                        pending, chunk = chunk[pos:], chunk[:pos]
+                        break
+                if chunk:
+                    await output.append(stream, chunk)
+            if pending:
+                await output.append(stream, pending)
+        tasks = [asyncio.create_task(forward(name, reader)) for name, reader in (
+            ("stdout", process.stdout), ("stderr", process.stderr),
+        ) if reader is not None]
+        try:
+            await asyncio.gather(process.wait(), *tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _stream_process_output(self, process, action, context) -> None:
         async def forward(stream, reader):
             sequence = 0
@@ -2609,25 +3694,39 @@ class NodePluginRuntimePort:
         process_id: int | None = None,
         native: bool = False,
         systemd_unit: str = "",
+        reliable: ReliableProcessOutput | None = None,
     ) -> None:
         """监控后台进程并回传输出和终态。"""
         timed_out = False
         finished_at = None
+        capture_incomplete = False
+        receipt = None
         tracked_pid = process_id if process_id is not None else process.pid
         try:
             try:
                 await asyncio.wait_for(
-                    self._stream_process_output(process, output_action, event_context),
+                    self._capture_reliable_process_output(process, reliable) if reliable is not None
+                    else self._stream_process_output(process, output_action, event_context),
                     timeout=timeout_seconds,
                 )
             except asyncio.TimeoutError:
                 timed_out = True
+                capture_incomplete = reliable is not None
                 if systemd_unit:
                     await self._control_systemd(systemd_unit)
                 await self._terminate_process(process)
                 if native:
                     await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id, owner_plugin_id=self._plugin_id)
+            except Exception:
+                if reliable is None:
+                    raise
+                capture_incomplete = True
+                if systemd_unit:
+                    await self._control_systemd(systemd_unit)
+                await self._terminate_process(process)
             finished_at = time.time()
+            if reliable is not None:
+                receipt = await reliable.finish_capture(incomplete=capture_incomplete, timeout_seconds=60)
             data = dict(event_context)
             data.update({
                 "workload_id": workload_id,
@@ -2636,8 +3735,22 @@ class NodePluginRuntimePort:
                 "exit_code": process.returncode,
                 "finished_at": finished_at,
             })
+            if receipt is not None:
+                data.update(self._output_receipt_fields(receipt))
             await self._websocket.websocket_send_json({"action": state_action, "data": data})
         finally:
+            if reliable is not None:
+                if receipt is None:
+                    with contextlib.suppress(Exception):
+                        receipt = await reliable.finish_capture(incomplete=True, timeout_seconds=0)
+                if receipt is not None and receipt["ack_seq"] >= receipt["final_seq"]:
+                    with contextlib.suppress(Exception):
+                        await reliable.cleanup_if_acked()
+                        self._reliable_outputs.pop((reliable.identity.job, reliable.identity.handle), None)
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(self._release_output_envelope,reliable.identity.job,reliable.identity.handle)
+                else:
+                    self._schedule_output_replay(reliable)
             try:
                 if systemd_unit:
                     await self._control_systemd(systemd_unit)
@@ -2651,11 +3764,19 @@ class NodePluginRuntimePort:
                         self._terminal_processes[process_id] = _TerminalProcess(
                             workload_id, process.returncode, finished_at,
                             "timeout" if timed_out else self._status_from_exit(process.returncode),
+                            self._output_receipt_fields(receipt) if receipt is not None else None,
                         )
                         while len(self._terminal_processes) > 1024:
                             self._terminal_processes.pop(next(iter(self._terminal_processes)))
                         self._processes.pop(process_id, None)
                         self._process_cpu_samples.pop(process_id, None)
+
+    @staticmethod
+    def _output_receipt_fields(receipt):
+        return {"reliable_output": True, "output_final_seq": receipt["final_seq"],
+                "output_capture_incomplete": receipt.get("capture_incomplete", True),
+                "output_ack_seq": receipt["ack_seq"], "logs_incomplete": bool(
+                    receipt["logs_incomplete"] or receipt["ack_seq"] < receipt["final_seq"])}
 
     def _owned_process(self, workload_id: str, pid: int) -> _TrackedProcess:
         """返回属于当前工作负载的进程。"""
@@ -2758,7 +3879,7 @@ class NodePluginRuntimePort:
             return "running"
         return "completed" if exit_code == 0 else "failed"
 
-    def _sample_process_resources(self, pid: int) -> dict[str, object]:
+    def _sample_process_resources(self, pid: int, systemd_unit: str = "") -> dict[str, object]:
         """采样本运行时拥有的进程 CPU 与内存用量。
 
         返回三个可选字段；psutil 不可用、进程已退出或无权限读取时统一为
@@ -2770,10 +3891,22 @@ class NodePluginRuntimePort:
             "memory_used_bytes": None,
             "memory_limit_bytes": None,
         }
+        memory_limit = None
+        if systemd_unit:
+            # READY 由受信 launcher 报告实际子进程 PID，而不是外层 systemd-run PID。
+            owned, memory_limit = read_workload_memory_limit(pid, systemd_unit)
+            if not owned:
+                return empty
         try:
             import psutil
         except Exception:
             return empty
+
+        if systemd_unit:
+            # 进程在读取期间退出或 PID 被重用时，不把其他任务的资源当作本任务采样。
+            owned, memory_limit = read_workload_memory_limit(pid, systemd_unit)
+            if not owned:
+                return empty
         try:
             process = psutil.Process(int(pid))
             with process.oneshot():
@@ -2799,41 +3932,8 @@ class NodePluginRuntimePort:
         return {
             "cpu_usage_pct": cpu_usage_pct,
             "memory_used_bytes": memory_used,
-            "memory_limit_bytes": self._process_memory_limit(),
+            "memory_limit_bytes": memory_limit,
         }
-
-    @staticmethod
-    def _process_memory_limit() -> int | None:
-        """返回进程可用内存上限。
-
-        优先读取当前 cgroup 的 ``MemoryMax``（systemd-run 隔离会设置它），
-        读不到时回落到宿主机物理内存总量，供上报端换算百分比。
-        """
-        for path in (
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ):
-            try:
-                with open(path, "r", encoding="utf-8") as handle:
-                    raw = handle.read().strip()
-            except OSError:
-                continue
-            if not raw or raw == "max":
-                continue
-            try:
-                value = int(raw)
-            except ValueError:
-                continue
-            # cgroup v1 用接近 i64 上限的值表示"无限制"。
-            if value <= 0 or value >= 1 << 60:
-                continue
-            return value
-        try:
-            import psutil
-
-            return int(psutil.virtual_memory().total)
-        except Exception:
-            return None
 
     def _restricted_env(
         self,
@@ -2918,6 +4018,8 @@ class NodePluginRuntimePort:
                 "--",
                 *argv,
             )
+        if self._cache_policy:
+            raise SecurityError("managed cache requires systemd private mount namespace; setpriv fallback denied")
         if allow_fallback and shutil.which("setpriv"):
             return (
                 "setpriv",
@@ -2982,6 +4084,8 @@ class NodePluginRuntimePort:
         try:
             self._system_users.cleanup_job_user(workload_id, owner_plugin_id=self._plugin_id)
         except SystemUserError:
+            if self._cache_policy and self._attempt_fence.read(workload_id) is not None:
+                raise
             # 清理是尽力而为：userdel 失败时留下孤儿由 GC 兜底。
             return
 

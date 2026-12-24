@@ -119,14 +119,16 @@ def _pid_exists(pid: int) -> bool:
 class VerifiedArtifactLedger:
     """宿主侧持久化账本：只记录经 artifact.download SHA-256 校验落盘或由此解包出的文件。"""
 
-    def __init__(self, *, owner_root: Path, host_state_dir: Path) -> None:
+    def __init__(self, *, owner_root: Path, host_state_dir: Path, cache_root: Path | None = None) -> None:
         self._owner_root = owner_root.resolve()
         self._host_state_dir = host_state_dir.resolve()
+        self._cache_root = cache_root.resolve() if cache_root else None
 
-    def update_roots(self, *, owner_root: Path, host_state_dir: Path) -> None:
+    def update_roots(self, *, owner_root: Path, host_state_dir: Path, cache_root: Path | None = None) -> None:
         """在 data_root 切换时刷新根目录引用。"""
         self._owner_root = owner_root.resolve()
         self._host_state_dir = host_state_dir.resolve()
+        self._cache_root = cache_root.resolve() if cache_root else None
 
     def _ledger_path(self) -> Path:
         return self._host_state_dir / "verified_artifacts.json"
@@ -155,6 +157,9 @@ class VerifiedArtifactLedger:
         if target.is_symlink():
             raise SecurityError(f"制品路径不得为符号链接: {target}")
         resolved_target = target.resolve()
+        if self._cache_root and self._cache_root in resolved_target.parents:
+            cache_key = hashlib.sha256(str(self._cache_root).encode()).hexdigest()
+            return "external-cache/" + cache_key + "/" + resolved_target.relative_to(self._cache_root).as_posix()
         if resolved_target == resolved_root or resolved_root not in resolved_target.parents:
             raise SecurityError(f"制品路径越界 owner 工作区: {target}")
         return resolved_target.relative_to(resolved_root).as_posix()
@@ -193,15 +198,17 @@ class VerifiedArtifactLedger:
             return
         resolved_root = self._owner_root.resolve()
         resolved_dir = target_dir.resolve()
-        if resolved_dir != resolved_root and resolved_root not in resolved_dir.parents:
+        if resolved_dir != resolved_root and resolved_root not in resolved_dir.parents and not (self._cache_root and self._cache_root in resolved_dir.parents):
             return
+        archive_digest = _file_sha256(source_archive)
         entries = self._read()
         changed = False
         if resolved_dir.is_file() and not resolved_dir.is_symlink():
-            rel = resolved_dir.relative_to(resolved_root).as_posix()
+            rel = self._relative_key(resolved_dir)
             entries[rel] = {
                 "sha256": _file_sha256(resolved_dir),
                 "source": "extract",
+                "archive_sha256": archive_digest,
                 "recorded_at": time.time(),
             }
             changed = True
@@ -209,10 +216,11 @@ class VerifiedArtifactLedger:
             for candidate in sorted(resolved_dir.rglob("*")):
                 if candidate.is_symlink() or not candidate.is_file():
                     continue
-                rel = candidate.relative_to(resolved_root).as_posix()
+                rel = self._relative_key(candidate)
                 entries[rel] = {
                     "sha256": _file_sha256(candidate),
                     "source": "extract",
+                    "archive_sha256": archive_digest,
                     "recorded_at": time.time(),
                 }
                 changed = True
@@ -224,10 +232,11 @@ class VerifiedArtifactLedger:
         resolved_root = self._owner_root.resolve()
         old_resolved = source_path.resolve()
         new_resolved = target_path.resolve()
-        if resolved_root not in old_resolved.parents or resolved_root not in new_resolved.parents:
+        try:
+            old_prefix = self._relative_key(old_resolved)
+            new_prefix = self._relative_key(new_resolved)
+        except SecurityError:
             return
-        old_prefix = old_resolved.relative_to(resolved_root).as_posix()
-        new_prefix = new_resolved.relative_to(resolved_root).as_posix()
         entries = self._read()
         updated: dict[str, dict[str, object]] = {}
         changed = False
@@ -253,9 +262,10 @@ class VerifiedArtifactLedger:
         if resolved_target == resolved_root:
             self._write({})
             return
-        if resolved_root not in resolved_target.parents:
+        try:
+            prefix = self._relative_key(resolved_target)
+        except SecurityError:
             return
-        prefix = resolved_target.relative_to(resolved_root).as_posix()
         entries = self._read()
         filtered = {
             key: value

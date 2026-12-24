@@ -644,9 +644,10 @@ class WorkspaceReclaimer:
         scanned = removed = skipped_active = skipped_lease = 0
         freed = 0
         errors: list[str] = []
-        # cache 最先回收，retained 最后，避免空间紧张时先删需要长期保留的产物。
+        # 先处理全部超期资源，再在确有空间压力时按 scope/LRU 逐项回收。
+        # 压力必须重新采样，否则一次低空间扫描会继续删除所有新缓存。
         order = ("cache", "workload", "retained")
-        low_space = min_free_percent > 0 and _free_percent(self._root) < min_free_percent
+        candidates: list[tuple[bool, str, float, Path]] = []
         for scope in order:
             ttl = self._ttl.get(scope, 0)
             # 运行时真实布局是 ``<root>/<owner>/<scope>/<resource>``：scope 在
@@ -687,75 +688,88 @@ class WorkspaceReclaimer:
                         age = current_time - _resource_mtime(entry)
                     except OSError:
                         continue
-                    if not low_space and age < ttl:
-                        continue
-                    if low_space and scope == "retained" and age < ttl:
-                        # 空间紧张也不提前删需要长期保留的产物，只删已超期的。
-                        continue
-                    # 抢占必须在**计量之前**：``_tree_size`` 会遍历整棵子树
-                    # （数万文件可达数十秒），计量后再抢占等于把最长的窗口
-                    # 留给租约方。抢占后立刻复核租约，确认自己真的赢了。
-                    reclaimed = _claim_for_reclaim(entry)
-                    if reclaimed is None:
-                        skipped_lease += 1
-                        continue
-                    size = _tree_size(
-                        entry,
-                        exclude=frozenset({
-                            RECLAIM_MARKER_NAME, WRITING_MARKER_NAME, RESOURCE_LOCK_NAME,
-                        }),
-                    )
-                    # 删除前的第二次复核**必须与 rmtree 一起在资源锁内**：
-                    # 只做"锁外复查 → 锁外 rmtree"时，写入方完全可以在复查
-                    # 之后、rmtree 之前进锁建好 ``.writing`` 并开始落盘，
-                    # 随后目录被连带删除（Codex 第 36 轮 BLOCKING-2：计量
-                    # 期间删掉认领标记、写完仍被删）。写入方的
-                    # "查 .reclaiming + 建 .writing"也在同一把锁内，因此锁内
-                    # 复查看到的必然是稳定状态。``create=False`` 保证不会把
-                    # 已消失的目录重建出来。
-                    try:
-                        with resource_lock(entry, create=False) as existed:
-                            # **先验证认领仍在**：计量期间第三方（写入方的失主
-                            # 清理、并发 GC 的接管）可能删掉 .reclaiming——
-                            # 认领失效意味着我们不再拥有删除权，此刻可能有
-                            # 新写入方刚进场（Codex 第 37 轮 B2 实测：计量中
-                            # 认领标记消失、写完仍被删）。放弃并让下一轮
-                            # 重新认领。
-                            if existed and not (entry / RECLAIM_MARKER_NAME).exists():
-                                deleted = False
-                                lease_protected = False
-                                stale_claim = True
-                            elif existed and self._may_delete_locked(entry):
-                                shutil.rmtree(entry)
-                                deleted = True
-                                lease_protected = False
-                                stale_claim = False
-                            else:
-                                deleted = False
-                                # 区分"被租约保护"与"被活写入方保护"，让统计
-                                # 与诊断分别落到 skipped_lease / skipped_active。
-                                lease_protected = (
-                                    entry / LEASE_MARKER_NAME
-                                ).exists()
-                                stale_claim = False
-                    except OSError as exc:
-                        _release_reclaim_claim(reclaimed, entry)
-                        errors.append(f"{entry}:{exc}")
-                        continue
-                    if not deleted:
-                        if not stale_claim:
-                            _release_reclaim_claim(reclaimed, entry)
-                        # stale_claim 时认领标记已被第三方删掉，无可撤销；
-                        # 下一轮 GC 会重新认领。
-                        if lease_protected:
-                            skipped_lease += 1
-                        elif existed:
-                            skipped_active += 1
-                        continue
-                    # 资源已删，它的互斥锁文件也没有意义了。
-                    release_resource_lock_file(entry)
-                    removed += 1
-                    freed += size
+                    candidates.append((age >= ttl, scope, age, entry))
+        # expired=True 的资源全部先回收；同一 scope 内跨 owner 按最后活跃时间排序。
+        candidates.sort(key=lambda item: (not item[0], order.index(item[1]), -item[2]))
+        for _expired_at_scan, scope, _age_at_scan, entry in candidates:
+            # 扫描所有 owner 期间目录可能被使用/刷新，重新确认年龄与当前剩余空间。
+            try:
+                expired = current_time - _resource_mtime(entry) >= self._ttl.get(scope, 0)
+            except OSError:
+                continue
+            if not expired:
+                # retained 无论空间压力如何都不能提前删除。
+                if scope == "retained" or min_free_percent <= 0:
+                    continue
+                if _free_percent(self._root) >= min_free_percent:
+                    continue
+            # 抢占必须在**计量之前**：``_tree_size`` 会遍历整棵子树
+            # （数万文件可达数十秒），计量后再抢占等于把最长的窗口
+            # 留给租约方。抢占后立刻复核租约，确认自己真的赢了。
+            reclaimed = _claim_for_reclaim(entry)
+            if reclaimed is None:
+                skipped_lease += 1
+                continue
+            size = _tree_size(
+                entry,
+                exclude=frozenset({
+                    RECLAIM_MARKER_NAME, WRITING_MARKER_NAME, RESOURCE_LOCK_NAME,
+                }),
+            )
+            if not expired and _free_percent(self._root) >= min_free_percent:
+                _release_reclaim_claim(reclaimed, entry)
+                continue
+            # 删除前的第二次复核**必须与 rmtree 一起在资源锁内**：
+            # 只做"锁外复查 → 锁外 rmtree"时，写入方完全可以在复查
+            # 之后、rmtree 之前进锁建好 ``.writing`` 并开始落盘，
+            # 随后目录被连带删除（Codex 第 36 轮 BLOCKING-2：计量
+            # 期间删掉认领标记、写完仍被删）。写入方的
+            # "查 .reclaiming + 建 .writing"也在同一把锁内，因此锁内
+            # 复查看到的必然是稳定状态。``create=False`` 保证不会把
+            # 已消失的目录重建出来。
+            try:
+                with resource_lock(entry, create=False) as existed:
+                    # **先验证认领仍在**：计量期间第三方（写入方的失主
+                    # 清理、并发 GC 的接管）可能删掉 .reclaiming——
+                    # 认领失效意味着我们不再拥有删除权，此刻可能有
+                    # 新写入方刚进场（Codex 第 37 轮 B2 实测：计量中
+                    # 认领标记消失、写完仍被删）。放弃并让下一轮
+                    # 重新认领。
+                    if existed and not (entry / RECLAIM_MARKER_NAME).exists():
+                        deleted = False
+                        lease_protected = False
+                        stale_claim = True
+                    elif existed and self._may_delete_locked(entry):
+                        shutil.rmtree(entry)
+                        deleted = True
+                        lease_protected = False
+                        stale_claim = False
+                    else:
+                        deleted = False
+                        # 区分"被租约保护"与"被活写入方保护"，让统计
+                        # 与诊断分别落到 skipped_lease / skipped_active。
+                        lease_protected = (
+                            entry / LEASE_MARKER_NAME
+                        ).exists()
+                        stale_claim = False
+            except OSError as exc:
+                _release_reclaim_claim(reclaimed, entry)
+                errors.append(f"{entry}:{exc}")
+                continue
+            if not deleted:
+                if not stale_claim:
+                    _release_reclaim_claim(reclaimed, entry)
+                # stale_claim 时认领标记已被第三方删掉，无可撤销；
+                # 下一轮 GC 会重新认领。
+                if lease_protected:
+                    skipped_lease += 1
+                elif existed:
+                    skipped_active += 1
+                continue
+            # 资源已删，它的互斥锁文件也没有意义了。
+            release_resource_lock_file(entry)
+            removed += 1
+            freed += size
         return ReclaimReport(
             scanned=scanned,
             removed=removed,

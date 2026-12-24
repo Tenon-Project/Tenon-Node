@@ -292,7 +292,10 @@ def _open_regular_file(root: Path, parts: tuple[str, ...]):
             os.close(directory)
 
 
-def _list_output_files_windows(root: Path, parts: tuple[str, ...]) -> list[dict[str, object]]:
+def _list_output_files_windows(
+    root: Path, parts: tuple[str, ...], *, max_depth: int = 4, matches=None, strict_depth: bool = False,
+    max_files: int = _MAX_FILES,
+) -> list[dict[str, object]]:
     """Windows 版输出目录枚举：逐项 lstat 复核并跳过链接。"""
     result: list[dict[str, object]] = []
     seen = 0
@@ -338,10 +341,15 @@ def _list_output_files_windows(root: Path, parts: tuple[str, ...]) -> list[dict[
                         continue
                     relative = prefix + item.name
                     _path(relative)
-                    if depth < 4 and stat.S_ISDIR(metadata.st_mode):
-                        scan(parent / item.name, relative + "/", depth + 1)
+                    if stat.S_ISDIR(metadata.st_mode):
+                        if depth < max_depth:
+                            scan(parent / item.name, relative + "/", depth + 1)
+                        elif strict_depth:
+                            raise SecurityError("输出目录深度超限")
                     elif stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
-                        if len(result) >= _MAX_FILES:
+                        if matches is not None and not matches(relative):
+                            continue
+                        if len(result) >= max_files:
                             raise SecurityError("输出目录文件数超限")
                         result.append({"path": relative, "size_bytes": metadata.st_size})
         finally:
@@ -351,9 +359,12 @@ def _list_output_files_windows(root: Path, parts: tuple[str, ...]) -> list[dict[
     return result
 
 
-def _list_output_files(root: Path, parts: tuple[str, ...]) -> list[dict]:
+def _list_output_files(
+    root: Path, parts: tuple[str, ...], *, max_depth: int = 4, matches=None, strict_depth: bool = False,
+    max_files: int = _MAX_FILES,
+) -> list[dict]:
     if os.name == "nt":
-        return _list_output_files_windows(root, parts)
+        return _list_output_files_windows(root, parts, max_depth=max_depth, matches=matches, strict_depth=strict_depth,max_files=max_files)
     result = []
     seen = 0
 
@@ -368,16 +379,21 @@ def _list_output_files(root: Path, parts: tuple[str, ...]) -> list[dict]:
                     continue
                 relative = prefix + item.name
                 _path(relative)
-                if depth < 4 and item.is_dir(follow_symlinks=False):
-                    child = os.open(item.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                    try:
-                        scan(child, relative + '/', depth + 1)
-                    finally:
-                        os.close(child)
+                if item.is_dir(follow_symlinks=False):
+                    if depth < max_depth:
+                        child = os.open(item.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        try:
+                            scan(child, relative + '/', depth + 1)
+                        finally:
+                            os.close(child)
+                    elif strict_depth:
+                        raise SecurityError('输出目录深度超限')
                 elif item.is_file(follow_symlinks=False):
                     metadata = item.stat(follow_symlinks=False)
                     if metadata.st_nlink == 1 and stat.S_ISREG(metadata.st_mode):
-                        if len(result) >= _MAX_FILES:
+                        if matches is not None and not matches(relative):
+                            continue
+                        if len(result) >= max_files:
                             raise SecurityError('输出目录文件数超限')
                         result.append({'path': relative, 'size_bytes': metadata.st_size})
 

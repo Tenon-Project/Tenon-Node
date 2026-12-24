@@ -36,6 +36,21 @@ _CAPABILITY_CATALOG = MappingProxyType({
         description="owner 隔离工作区、缓存与保留目录生命周期",
         risk_level="low",
     ),
+    "cache.managed": RuntimeCapabilitySpec(
+        name="cache.managed", permission="runtime.workspace",
+        operations=("policy", "lease", "release", "fence_workload"),
+        description="owner 隔离的节点缓存策略、租约和终态隔离", risk_level="medium",
+    ),
+    "package.python.offline": RuntimeCapabilitySpec(
+        name="package.python.offline", permission="runtime.process",
+        operations=("verified_install",),
+        description="校验本地二进制制品并离线安装 Python 依赖", risk_level="high",
+    ),
+    "artifact.guarded_input.stage": RuntimeCapabilitySpec(
+        name="artifact.guarded_input.stage", permission="runtime.artifact.guarded_input",
+        operations=("begin", "chunk", "finish", "promote"),
+        description="绑定任务、执行、节点和文件的加密输入制品暂存", risk_level="critical",
+    ),
     "artifact.download": RuntimeCapabilitySpec(
         name="artifact.download",
         permission="runtime.artifact.download",
@@ -62,6 +77,21 @@ _CAPABILITY_CATALOG = MappingProxyType({
         permission="runtime.process",
         operations=("run", "stream_output"),
         description="direct argv 有界进程执行与输出回传",
+        risk_level="high",
+    ),
+    "docker.logs.follow": RuntimeCapabilitySpec(
+        name="docker.logs.follow", permission="runtime.docker.logs",
+        operations=("follow", "acknowledge", "status", "stop"),
+        description="与 owner 任务身份绑定的 Docker 实际日志订阅", risk_level="critical",
+    ),
+    "docker.artifacts.collect": RuntimeCapabilitySpec(
+        name="docker.artifacts.collect", permission="runtime.docker.artifacts",
+        operations=("manifest", "read_chunk", "release"),
+        description="与 owner、已退出容器、绑定执行严格匹配的受控产物读取", risk_level="critical",
+    ),
+    "process.reliable_output": RuntimeCapabilitySpec(
+        name="process.reliable_output", permission="runtime.process",
+        operations=("capture", "acknowledge"), description="owner 隔离的进程日志持久投递与确认",
         risk_level="high",
     ),
     "process.managed": RuntimeCapabilitySpec(

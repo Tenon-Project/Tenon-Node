@@ -17,6 +17,7 @@ import stat
 import subprocess
 import tarfile
 import time
+import threading
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -203,16 +204,23 @@ class _DockerLogContainer(Protocol):
         """读取容器日志字节。"""
 
 
+_FORMAL_DOCKER_CREATE_LOCK = threading.Lock()
+_GUARDED_DOCKER_PREPARING: set[str] = set()
+
+
 class DockerService:
-    def __init__(self, ws, safe_config_getter: Callable[[], dict] | None = None):
+    def __init__(self, ws, safe_config_getter: Callable[[], dict] | None = None, *,
+                 host_config_getter: Callable[[], dict] | None = None):
         self._ws = ws
         self._safe_config_getter = safe_config_getter
+        self._host_config_getter = host_config_getter
         self._client: Any = None
 
     async def handle(self, resource: str, operation: str, payload: dict) -> None:
         payload = payload if isinstance(payload, dict) else {}
         resource = str(resource or payload.get("resource") or "").strip().lower()
         operation = str(operation or payload.get("operation") or "").strip().lower()
+        guarded_preparing = None
         try:
             if not self._safe_enabled("docker_manager", False):
                 return await self._send_error(payload, resource, operation, "Docker管理未启用")
@@ -224,6 +232,14 @@ class DockerService:
                 if required_flag and not self._safe_enabled(required_flag, False):
                     return await self._send_error(payload, resource, operation, "该Docker写操作未启用")
             if resource == 'container' and operation == 'create':
+                if payload.get("guarded_input_refs"):
+                    _root, binding=self._guarded_input_binding(payload)
+                    job=binding["job_id"]
+                    with _FORMAL_DOCKER_CREATE_LOCK:
+                        if job in _GUARDED_DOCKER_PREPARING:
+                            raise SecurityError("guarded Docker input preparation already in progress")
+                        _GUARDED_DOCKER_PREPARING.add(job)
+                        guarded_preparing=job
                 self._validate_container_mount_request(payload)
                 self._prepare_managed_runtime(payload)
                 await self._prepare_managed_code(payload)
@@ -237,15 +253,72 @@ class DockerService:
         except Exception as e:
             logger.error(f"Docker管理操作失败: {resource}.{operation}: {e}")
             await self._send_error(payload, resource, operation, str(e))
+        finally:
+            if guarded_preparing is not None:
+                with _FORMAL_DOCKER_CREATE_LOCK:
+                    _GUARDED_DOCKER_PREPARING.discard(guarded_preparing)
+
+    def _guarded_input_binding(self,payload):
+        from node_agent.plugins.runtime_port import _resolve_data_root
+        from node_agent.plugins.docker_log_policy import formal_labels
+        binding=payload.get("guarded_input_binding")
+        labels=payload.get("labels")
+        if (type(binding) is not dict or set(binding)!={"node_uuid","job_id","project_id","exec_handle_id","attempt_generation"}
+                or not formal_labels(labels) or self._host_config_getter is None):
+            raise SecurityError("guarded Docker input requires exact host dispatch binding")
+        config=self._host_config_getter()
+        server=config.get("server") if isinstance(config,dict) else None
+        node_uuid=server.get("node_uuid") if isinstance(server,dict) else None
+        if (type(node_uuid) is not str or str(uuid.UUID(node_uuid))!=node_uuid
+                or binding["node_uuid"]!=node_uuid
+                or binding["job_id"]!=labels.get("sm.training.job_id")
+                or binding["project_id"]!=labels.get("sm.training.project_id")
+                or binding["exec_handle_id"]!=labels.get("sm.training.exec_handle_id")
+                or self._workspace_id(payload)!=binding["job_id"]
+                or type(binding["attempt_generation"]) is not int or not 1<=binding["attempt_generation"]<=2**53-1
+                or labels.get("sm.training.attempt_generation")!=str(binding["attempt_generation"])):
+            raise SecurityError("guarded Docker input execution differs from managed container")
+        mounts=payload.get("mounts")
+        if (not isinstance(mounts,list) or len([m for m in mounts if isinstance(m,dict)
+                and m.get("target")=="/workspace/inputs" and m.get("source")=="inputs"
+                and m.get("type")=="managed_workspace" and m.get("mode")=="ro"])!=1):
+            raise SecurityError("guarded Docker input mount must be read-only")
+        root=_resolve_data_root(self._host_config_getter).resolve()/".host_state"/"training-runner-docker"
+        return root,binding
 
     async def _prepare_managed_input_files(self, payload: dict[str, object]) -> None:
         files = payload.get('input_file_refs', [])
-        if files == []:
+        guarded = payload.get('guarded_input_refs', [])
+        if not files and not guarded:
+            if 'guarded_input_binding' in payload:
+                raise SecurityError("unexpected guarded Docker input binding")
             return
         from node_agent.services.workload_files import download_workload_files
 
         target = _managed_workspace_root() / self._workspace_id(payload) / 'inputs'
-        await download_workload_files(target, files, config_getter=self._safe_config)
+        if guarded:
+            from node_agent.plugins.guarded_artifact_input import split_input_refs,promote_inputs
+            if type(files) is not list or type(guarded) is not list:
+                raise SecurityError("invalid Docker input lists")
+            legacy,selected=split_input_refs(files+guarded)
+            if legacy!=files or selected!=guarded:
+                raise SecurityError("guarded Docker input descriptors cannot use legacy delivery")
+            root,binding=self._guarded_input_binding(payload)
+            def quota_check(size):
+                # Destination copy consumes space in addition to private staging.
+                from node_agent.services.system_storage.data_root import QuotaGuard
+                config=self._host_config_getter()
+                runtime=config.get("plugin_runtime") or {}
+                guard=QuotaGuard(root=root.parent.parent,quota_bytes=int(runtime.get("node_quota_gb") or 0)*1024**3,
+                    min_free_percent=int(runtime.get("min_free_percent") or 0))
+                free=shutil.disk_usage(target.parent).free
+                if not guard.check(size).get("allowed") or free<size+128*1024**2:
+                    raise SecurityError("insufficient disk capacity for guarded Docker input")
+            await asyncio.to_thread(promote_inputs,root,"training-runner-docker",
+                binding["node_uuid"],binding["job_id"],binding["project_id"],binding["exec_handle_id"],
+                binding["attempt_generation"],target,selected,quota_check=quota_check)
+        if files:
+            await download_workload_files(target, files, config_getter=self._safe_config)
         await asyncio.to_thread(self._secure_dataset_tree, target, str(payload.get('user') or ''))
 
     async def _collect_managed_files(self, payload: dict[str, object]) -> dict:
@@ -1111,7 +1184,45 @@ class DockerService:
                 ),
             )
             self._ensure_container_image(client, kwargs["image"], payload)
-            container = client.containers.create(**kwargs)
+            from node_agent.plugins.docker_log_policy import formal_labels, MAX_MANAGED_CONTAINERS, OWNER
+            if formal_labels(kwargs.get("labels")):
+                # Serialize exact managed formal workload admission. Existing
+                # retained containers count against the total bounded budget
+                # until their ACKed terminal cleanup removes them.
+                with _FORMAL_DOCKER_CREATE_LOCK:
+                    if payload.get("guarded_input_refs"):
+                        from node_agent.plugins.guarded_artifact_input import staged_project
+                        root,binding=self._guarded_input_binding(payload)
+                        project=staged_project(root,"training-runner-docker",binding["node_uuid"],
+                            binding["job_id"],binding["exec_handle_id"],binding["attempt_generation"])
+                        if project!=binding["project_id"]:
+                            raise SecurityError("guarded Docker input staging admission changed")
+                        # Validate the actual normalized Engine bind mapping,
+                        # not just the pre-merge human-facing mounts list.
+                        source=str(self._resolve_managed_mount_source(payload,"inputs"))
+                        volumes=kwargs.get("volumes")
+                        if (not isinstance(volumes,dict) or volumes.get(source)!={"bind":"/workspace/inputs","mode":"ro"}
+                                or sum(1 for v in volumes.values() if isinstance(v,dict)
+                                       and v.get("bind")=="/workspace/inputs")!=1):
+                            raise SecurityError("guarded Docker input final read-only mount mismatch")
+                        # Refuse another bind of the same managed directory or
+                        # a child at a different target; it would bypass ro.
+                        for path,bind in volumes.items():
+                            if path==source:continue
+                            path=Path(str(path))
+                            if path.is_absolute() and Path(source) in path.parents:
+                                raise SecurityError("guarded Docker input descendant bind forbidden")
+                            if path.is_absolute() and path in Path(source).parents:
+                                if path!=Path(source).parent or bind!={"bind":"/workspace","mode":"rw"}:
+                                    raise SecurityError("guarded Docker input overlapping mount forbidden")
+                    retained = client.containers.list(all=True, filters={"label": [
+                        "sm.training.plugin=" + OWNER, "sm.training.exec_handle_id",
+                    ]})
+                    if len(retained) >= MAX_MANAGED_CONTAINERS:
+                        raise SecurityError("managed Docker log/container budget exhausted")
+                    container = client.containers.create(**kwargs)
+            else:
+                container = client.containers.create(**kwargs)
             return self._container_summary(container)
         if operation == "start":
             container = self._get_container(payload)
@@ -1914,6 +2025,23 @@ class DockerService:
             volumes = self._mounts_to_volumes(merged["mounts"], payload)
             if volumes:
                 kwargs["volumes"] = self._merge_volumes(kwargs.get("volumes"), volumes)
+        from node_agent.plugins.docker_log_policy import formal_labels, bounded_log_options
+        if formal_labels(kwargs.get("labels")):
+            labels = kwargs["labels"]
+            if (not isinstance(payload.get("managed_workspace"), dict) or
+                    not re.fullmatch(r"dispatch-[0-9a-f]{64}", str(labels.get("sm.training.exec_handle_id",""))) or
+                    any(str(uuid.UUID(str(labels.get(k,"")))) != labels.get(k)
+                        for k in ("sm.training.job_id","sm.training.project_id"))):
+                raise SecurityError("invalid formal managed Docker identity")
+            # Node-owned immutable settings: no payload override, no TTY,
+            # auto-remove, or restart. Bounded disk use <= 16*64MiB*2.
+            if kwargs.get("tty") or kwargs.get("auto_remove"):
+                raise SecurityError("TTY/auto-remove incompatible with durable training logs")
+            restart = kwargs.get("restart_policy") or {}
+            if not isinstance(restart,dict) or restart.get("Name") not in (None,"","no"):
+                raise SecurityError("restart incompatible with durable training logs")
+            kwargs.update(tty=False,auto_remove=False,restart_policy={"Name":"no"},
+                log_config=docker.types.LogConfig(type="json-file",config=bounded_log_options(self._safe_config())))
         self._normalize_container_host_config_numbers(kwargs)
         kwargs.setdefault("detach", True)
         return kwargs
@@ -2164,7 +2292,7 @@ class DockerService:
             allowed_sources.add('code')
         if isinstance(payload.get('dataset_version_refs'), list):
             allowed_sources.add('datasets')
-        if payload.get('input_file_refs'):
+        if payload.get('input_file_refs') or payload.get('guarded_input_refs'):
             allowed_sources.add('inputs')
         relative_source = self._validate_workspace_relative_path(source, allow_root=True)
         if relative_source.as_posix() not in allowed_sources:

@@ -763,19 +763,38 @@ class StorageActions:
             # 回收全程持有共享租约：切根必须等扫完，否则删到一半开始复制会
             # 得到一份既缺文件又与新根不一致的结果。
             with WriteLease():
-                return reclaimer.reclaim(min_free_percent=min_free).to_data()
+                result = reclaimer.reclaim(min_free_percent=min_free).to_data()
+                from node_agent.plugins.owner_cache_policy import configured_profiles, reclaim as reclaim_cache
+                try:
+                    reports = [reclaim_cache(profile, min_free_percent=min_free) for profile in configured_profiles(config, root).values()]
+                except (OSError, ValueError, RuntimeError) as exc:
+                    errors = list(result.get("errors", ()))
+                    errors.append(f"managed cache: {type(exc).__name__}")
+                    result["errors"] = errors[:32]
+                else:
+                    for key in ("scanned", "removed", "freed_bytes", "skipped_lease"):
+                        result[key] = int(result.get(key, 0)) + sum(int(report[key]) for report in reports)
+                return result
 
         return await asyncio.to_thread(_run_reclaim)
 
     def quota_check(self, additional_bytes: int) -> dict[str, object]:
         """供写入路径调用的配额检查。"""
         config = self._config_getter()
+        root = self._resolve_data_root()
+        from node_agent.plugins.owner_cache_policy import configured_profiles, managed_bytes
+        dedicated = sum(managed_bytes(profile) for profile in configured_profiles(config, root).values())
         guard = QuotaGuard(
-            root=self._resolve_data_root(),
+            root=root,
             quota_bytes=int(config.get("node_quota_gb", 0)) * 1024**3,
             min_free_percent=int(config.get("min_free_percent", 10)),
         )
-        return guard.check(additional_bytes)
+        decision = guard.check(additional_bytes + dedicated)
+        if "used_bytes" in decision:
+            decision["used_bytes"] = int(decision["used_bytes"]) + dedicated
+        if "additional_bytes" in decision:
+            decision["additional_bytes"] = additional_bytes
+        return decision
 
     def _leases_in_retained(self) -> tuple[str, ...]:
         """读取各 scope 下带 ``.lease`` 标记的资源，作为不可回收集合。
@@ -807,6 +826,18 @@ class StorageActions:
         data = manager.directory_usage()
         config = self._config_getter()
         data["quota_bytes"] = int(config.get("node_quota_gb", 0)) * 1024**3
+        from node_agent.plugins.owner_cache_policy import configured_profiles, managed_bytes
+        try:
+            for policy in configured_profiles(config, self._resolve_data_root()).values():
+                if policy.initialize(create=False):
+                    size = managed_bytes(policy)
+                    scope = data["scopes"]["cache"]
+                    scope["paths"].append(str(policy.path))
+                    scope["bytes"] += size
+                    data["total_bytes"] += size
+        except (OSError, ValueError, RuntimeError):
+            # Invalid optional path must not obscure general storage information.
+            pass
         try:
             usage = shutil.disk_usage(self._resolve_data_root())
             data["disk_total_bytes"] = usage.total

@@ -16,3 +16,4 @@ paramiko>=5.0.0; platform_system!="Windows"
 pywinpty; platform_system=="Windows"
 certifi>=2026.10.19
 urllib3>=2.8.0
+packaging>=24.2

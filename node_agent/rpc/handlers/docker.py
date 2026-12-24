@@ -21,7 +21,7 @@ REGISTRY = RpcModuleRegistry("docker")
 
 
 def _new_docker_service(ctx: RpcNodeContext, bridge: Any) -> DockerService:
-    return DockerService(bridge, safe_config_getter=ctx.safe_config)
+    return DockerService(bridge, safe_config_getter=ctx.safe_config, host_config_getter=ctx.config_getter)
 
 
 def _req_to_payload(req: Any, json_fallback_fields: tuple[str, ...] = ()) -> dict[str, Any]:

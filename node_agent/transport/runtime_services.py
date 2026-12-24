@@ -61,7 +61,7 @@ class NodeRuntimeServices:
             download_file=DownloadService(websocket, session, connection.download_file_url, access_token),
             deploy_bundle=DeployBundleService(websocket, safe_getter),
             file_manager=FileManager(websocket, session, connection.http_base_url, access_token, safe_getter),
-            docker_manager=DockerService(websocket, safe_getter),
+            docker_manager=DockerService(websocket, safe_getter, host_config_getter=config_getter),
             drift_probe=DriftProbeService(websocket),
             remote_desktop=RemoteDesktopService(websocket, session),
             per_proc_gpu=PerProcessGpuService(),

@@ -39,12 +39,14 @@ _ALLOWED_SET_KEYS = {
     "server.tls_client_key_file",
     "server.re_connect",
     "server.client_name",
+    "plugin_runtime.python_package_installer",
     # safe.* 全部放开（运行时安全开关）
 }
 
 # 高危字段，set 时必须 --force
 _FORCE_KEYS = {
     "server.client_token",
+    "plugin_runtime.python_uv_sha256",
 }
 
 # server 布尔字段
@@ -165,6 +167,9 @@ worker_log_line_bytes = 4096
 sandbox_user = "nobody"
 worker_require_os_sandbox = true
 device_access_auto_create_user = false
+python_package_installer = "auto"
+# administrator verifies official uv binary; no automatic installation/download
+python_uv_sha256 = ""
 """
 
 
@@ -215,7 +220,7 @@ def set_value(
 ) -> None:
     """修改单个配置值，保留注释、原子写回并收紧权限为 0600。"""
     config_path = resolve_config_path(config)
-    _require_config(config_path)
+    raw_config = _require_config(config_path)
 
     # 权限校验：仅允许白名单 + safe.*；高危字段需 --force
     if not (_is_allowed_key(key)):
@@ -227,6 +232,11 @@ def set_value(
         raise typer.Exit(code=2)
 
     typed_value = _coerce_value(key, value)
+    if key in {"plugin_runtime.python_package_installer", "plugin_runtime.python_uv_sha256"}:
+        from node_agent.plugins.verified_python_installer import installer_config
+        settings = dict(raw_config.get("plugin_runtime") or {})
+        settings[key.split(".", 1)[1]] = typed_value
+        installer_config(settings)
     _replace_key_in_file(config_path, key, typed_value)
 
     # 收紧权限
@@ -235,6 +245,54 @@ def set_value(
 
     typer.secho(f"已更新 {key} = {toml_scalar_repr(typed_value)}", fg=typer.colors.GREEN)
     typer.echo("提示：修改后请重启服务使配置生效（`python -m node_agent cli service restart`）。")
+
+
+@app.command(name="cache-profile-set")
+def cache_profile_set(
+    owner: str = typer.Argument(..., help="已授权插件 owner"),
+    path: str = typer.Option(..., "--path", help="节点上独占缓存绝对目录"),
+    ttl_hours: int = typer.Option(24, "--ttl-hours"),
+    max_entries: int = typer.Option(4, "--max-entries"),
+    max_gib: int = typer.Option(0, "--max-gib"),
+    retention: str = typer.Option("reuse", "--retention"),
+    config: str = typer.Option(None, "--config", "-c"),
+    force: bool = typer.Option(False, "--force"),
+) -> None:
+    """原子设置单 owner 缓存策略，不搬迁旧目录。"""
+    from node_agent.plugins.owner_cache_policy import configured_profiles
+    from utils.security import SecurityError
+    import json
+    import tomllib
+    config_path = resolve_config_path(config)
+    raw = _require_config(config_path)
+    runtime = dict(raw.get("plugin_runtime") or {})
+    profiles = dict(runtime.get("cache_profiles") or {})
+    old = profiles.get(owner)
+    if (not old or old.get("path") != path) and not force:
+        raise typer.BadParameter("新增/修改目录需要 --force，不会迁移旧目录")
+    settings = {"path": path, "ttl_hours": ttl_hours, "max_entries": max_entries, "max_gib": max_gib, "retention": retention}
+    profiles[owner] = settings
+    runtime["cache_profiles"] = profiles
+    root = Path(str(runtime.get("data_root") or Path.cwd() / "data" / "plugin_runtime")).resolve()
+    configured_profiles(runtime, root)
+    # Existing full owner table is replaced atomically; all unrelated content stays.
+    section = '[plugin_runtime.cache_profiles.' + json.dumps(owner) + ']'
+    lines = Path(config_path).read_text(encoding="utf-8").splitlines(keepends=True)
+    replacement = [section + "\n"] + [f"{key} = {toml_scalar_repr(value)}\n" for key, value in settings.items()]
+    start = next((i for i, line in enumerate(lines) if line.strip() in {section, "[plugin_runtime.cache_profiles." + owner + "]"}), None)
+    if start is not None:
+        end = next((i for i in range(start + 1,len(lines)) if re.match(r"^\s*\[", lines[i])), len(lines))
+        lines[start:end] = replacement + ["\n"]
+    elif old is not None:
+        raise typer.BadParameter("缓存策略必须使用独立 TOML 表；请手工校正原有内联配置")
+    else:
+        lines += ["\n"] + replacement
+    text = "".join(lines)
+    check = tomllib.loads(text)
+    if check.get("plugin_runtime", {}).get("cache_profiles", {}).get(owner) != settings:
+        raise typer.BadParameter("配置写入验证失败")
+    _atomic_write(config_path, text)
+    typer.echo("缓存策略已保存；节点重启后生效。旧目录不会迁移。")
 
 
 @app.command(name="validate")
@@ -263,6 +321,18 @@ def validate(
     safe = raw.get("safe")
     if safe is None:
         problems.append("缺少 [safe] 段")
+
+    runtime = raw.get("plugin_runtime") or {}
+    if isinstance(runtime, dict):
+        from node_agent.plugins.owner_cache_policy import configured_profiles
+        from node_agent.plugins.verified_python_installer import installer_config
+        from utils.security import SecurityError
+        root = Path(str(runtime.get("data_root") or Path.cwd() / "data" / "plugin_runtime")).resolve()
+        try:
+            configured_profiles(runtime, root)
+            installer_config(runtime)
+        except (OSError, ValueError, SecurityError) as exc:
+            problems.append(str(exc))
 
     if problems:
         for p in problems:

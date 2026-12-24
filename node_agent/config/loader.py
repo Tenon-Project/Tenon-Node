@@ -99,6 +99,9 @@ _DEFAULT_PLUGIN_RUNTIME_CONFIG: dict[str, Any] = {
     "sandbox_user": "nobody",
     "worker_require_os_sandbox": True,
     "device_access_auto_create_user": False,
+    "cache_profiles": {},
+    "python_package_installer": "auto",
+    "python_uv_sha256": "",
 }
 
 

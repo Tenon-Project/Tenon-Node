@@ -23,6 +23,7 @@ from node_agent.plugins.error_detail import PLUGIN_ERROR_DETAIL_LIMIT
 from node_agent.plugins.runtime_contracts import DeviceEnumerationResult
 from node_agent.plugins.runtime_port import NodePluginRuntimePort
 from node_agent.protocol.actions import get_all_actions
+from utils.security import SecurityError
 from utils.logger import logger
 
 
@@ -174,6 +175,8 @@ class PluginWorkerSupervisor:
         self._process: subprocess.Popen[str] | None = None
         self._messages: queue.Queue[dict[str, object]] = queue.Queue()
         self._request_lock = threading.RLock()
+        self._unfinished_host_calls = []
+        self._retiring = False
         self._writer_lock = threading.Lock()
         self._report_lock = threading.Lock()
         self._restart_times: deque[float] = deque()
@@ -215,11 +218,171 @@ class PluginWorkerSupervisor:
         """在线程中驱动同步 JSON RPC，避免阻塞节点事件循环。"""
         self._event_loop = asyncio.get_running_loop()
         self._schedule_report_flush()
+        if not self._retiring and not action.endswith((":launch",":follow")):
+            schedule_recovery=getattr(self._runtime_port,"schedule_reliable_output_recovery",None)
+            if callable(schedule_recovery):
+                schedule_recovery()
+        if action == f"plugin:{self._plugin_id}:launch_probe":
+            spec = get_all_actions().get(action)
+            if (not spec or not spec.critical or spec.owner_plugin_id != self._plugin_id
+                    or spec.direction != "panel_to_node" or self._retiring):
+                raise SecurityError("container launch proof unavailable")
+            return await asyncio.to_thread(self._container_launch_probe, dict(payload))
+        if action in {f"plugin:{self._plugin_id}:stage_input_begin",
+                      f"plugin:{self._plugin_id}:stage_input_chunk",
+                      f"plugin:{self._plugin_id}:stage_input_finish",
+                      f"plugin:{self._plugin_id}:stage_input_abort"}:
+            spec = get_all_actions().get(action)
+            if (not spec or not spec.critical or spec.owner_plugin_id != self._plugin_id
+                    or spec.direction != "panel_to_node" or self._retiring):
+                raise SecurityError("guarded input stage unavailable")
+            return await asyncio.to_thread(self._guarded_input_action, action, dict(payload))
+        if action in {f"plugin:{self._plugin_id}:collect_manifest",
+                      f"plugin:{self._plugin_id}:collect_chunk",
+                      f"plugin:{self._plugin_id}:collect_release"}:
+            spec = get_all_actions().get(action)
+            if (not spec or not spec.critical or spec.owner_plugin_id != self._plugin_id
+                    or spec.direction != "panel_to_node" or self._retiring):
+                raise SecurityError("guarded artifact collection action unavailable")
+            # This is owner-host IO, not a proxy to the plugin worker; the raw
+            # bytes must never cross its JSON IPC or normal result logs.
+            return await asyncio.to_thread(self._guarded_artifact_action, action, dict(payload))
+        if action == f"plugin:{self._plugin_id}:output_ack":
+            spec = get_all_actions().get(action)
+            if (not spec or not spec.critical or spec.owner_plugin_id != self._plugin_id
+                    or spec.direction != "panel_to_node" or self._retiring):
+                raise SecurityError("reliable output acknowledgement unavailable")
+            if set(payload) != {"request_id", "job_id", "handle_id", "through_seq"}:
+                raise SecurityError("invalid reliable output acknowledgement payload")
+            if (type(payload["request_id"]) is not str or type(payload["handle_id"]) is not str
+                    or len(payload["handle_id"]) > 90 or type(payload["through_seq"]) is not int
+                    or not 0 <= payload["through_seq"] <= 2**53-1
+                    or payload["request_id"] != f'{payload["handle_id"]}-ack-{payload["through_seq"]}'):
+                raise SecurityError("invalid reliable output acknowledgement identity")
+            return await self._runtime_port.ack_reliable_output(
+                payload["job_id"], payload["handle_id"], payload["through_seq"],
+            )
+        if action == f"plugin:{self._plugin_id}:cancel_prepare":
+            # The registry has already authenticated the declared critical HMAC action.
+            # Do not wait for the owner's serial worker while it is executing pip/uv.
+            if not self._supports_attempt_cancellation() or self._retiring:
+                raise SecurityError("managed cancellation action unavailable")
+            if set(payload) != {"request_id", "job_id", "attempt_id", "attempt_generation"}:
+                raise SecurityError("invalid managed cancellation payload")
+            if type(payload["request_id"]) is not str or not 1 <= len(payload["request_id"]) <= 128:
+                raise SecurityError("invalid managed cancellation request identity")
+            return await self._runtime_port.cancel_workload_attempt(
+                payload["job_id"], payload["attempt_id"], payload["attempt_generation"],
+            )
         return await asyncio.to_thread(
             self._request,
             {"type": "action", "action": action, "payload": dict(payload)},
             timeout_seconds,
         )
+
+    def _supports_attempt_cancellation(self) -> bool:
+        spec = get_all_actions().get(f"plugin:{self._plugin_id}:cancel_prepare")
+        return bool(spec and spec.owner_plugin_id == self._plugin_id and spec.critical
+                    and spec.direction == "panel_to_node")
+
+    def _container_launch_probe(self, payload: dict) -> dict:
+        with self._request_lock:
+            if self._retiring:
+                raise SecurityError("container launch proof owner retired")
+            self._ensure_host_calls_drained()
+            self._runtime_port._require("runtime.docker.logs")
+            self._runtime_port._require_capability("docker.logs.follow")
+            from node_agent.plugins.docker_guarded_artifact import launch_probe
+            try:
+                return launch_probe(self._runtime_port, payload)
+            except Exception:
+                raise SecurityError("container launch proof unavailable") from None
+
+    def _guarded_input_action(self, action: str, payload: dict) -> dict:
+        with self._request_lock:
+            if self._retiring:
+                raise SecurityError("guarded input owner retired")
+            self._ensure_host_calls_drained()
+            try:
+                short = action.removeprefix(f"plugin:{self._plugin_id}:")
+                if short == "stage_input_abort":
+                    if self._supports_attempt_cancellation():
+                        raise SecurityError("managed attempt requires normal cancellation")
+                    self._runtime_port._require("runtime.artifact.guarded_input")
+                    self._runtime_port._require_capability("artifact.guarded_input.stage")
+                    self._runtime_port._require_capability("docker.artifacts.collect")
+                    from node_agent.plugins.docker_guarded_artifact import abort_guarded_inputs
+                    return abort_guarded_inputs(self._runtime_port, payload)
+                return self._runtime_port.stage_guarded_input(
+                    short, payload, managed_attempt=self._supports_attempt_cancellation())
+            except Exception:
+                raise SecurityError("guarded input stage refused") from None
+
+    def _guarded_artifact_action(self, action: str, payload: dict) -> dict:
+        with self._request_lock:
+            if self._retiring:
+                raise SecurityError("guarded artifact collection retired")
+            self._ensure_host_calls_drained()
+            short = action.removeprefix(f"plugin:{self._plugin_id}:")
+            if self._supports_attempt_cancellation():
+                if short not in {"collect_manifest", "collect_chunk"}:
+                    raise SecurityError("unsupported guarded artifact action")
+                result = self._runtime_port.collect_guarded_artifact(short, payload)
+            elif short in {"collect_manifest", "collect_chunk", "collect_release"}:
+                from node_agent.plugins import docker_guarded_artifact
+                result = getattr(docker_guarded_artifact, short)(self._runtime_port, payload)
+            else:
+                raise SecurityError("unsupported guarded artifact owner")
+            if short != "collect_chunk":
+                return result
+            from node_agent.plugins.artifact_chunk_envelope import seal_chunk
+            return seal_chunk(self._runtime_port._output_node_uuid(), action, payload,
+                              result, payload["artifact_envelope_key"])
+
+    def _bind_workload_action(self, envelope: Mapping[str, object]) -> None:
+        if envelope.get("type") != "action":
+            return
+        action=str(envelope.get("action") or "")
+        short=action.removeprefix(f"plugin:{self._plugin_id}:")
+        payload=envelope.get("payload")
+        if type(payload) is not dict:
+            raise SecurityError("invalid workload action payload")
+        job=payload.get("job_id")
+        if self._supports_attempt_cancellation() and short in {"prepare","launch","cleanup"}:
+            if "attempt_id" not in payload and "attempt_generation" not in payload:
+                if self._runtime_port.has_workload_attempt(job):
+                    raise SecurityError("workload action missing bound attempt")
+            else:
+                self._runtime_port.bind_workload_attempt(job,payload.get("attempt_id"),payload.get("attempt_generation"),short)
+                if short=="launch":
+                    register_mode=getattr(self._runtime_port,"record_workload_output_request",None)
+                    if callable(register_mode):
+                        register_mode(job,payload["attempt_id"],payload["attempt_generation"],payload.get("reliable_output") is True)
+        if "output_envelope_key" not in payload:
+            return
+        spec=get_all_actions().get(action)
+        if (not spec or not spec.critical or spec.direction!="panel_to_node"
+                or spec.owner_plugin_id!=self._plugin_id or short not in ("launch","follow") or self._retiring):
+            raise SecurityError("invalid reliable output envelope registration action")
+        handle=payload.get("request_id")
+        if short=="launch":
+            if (not self._supports_attempt_cancellation() or payload.get("reliable_output") is not True
+                    or type(handle) is not str or not handle.endswith("-launch")):
+                raise SecurityError("invalid reliable output launch binding")
+            handle=handle.removesuffix("-launch")
+            if payload.get("attempt_id")!=handle:
+                raise SecurityError("reliable output launch attempt mismatch")
+        self._runtime_port.bind_output_envelope(job,handle,payload["output_envelope_key"])
+
+    def reserve_unload(self) -> None:
+        """Refuse replacement while active callbacks or timed-out writes remain."""
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("plugin owner has an active action; retry unload after it settles")
+        try:
+            self._ensure_host_calls_drained()
+            self._retiring = True
+        finally:
+            self._request_lock.release()
 
     def stop(self) -> None:
         """尽力执行 on_unload 后终止进程。"""
@@ -364,6 +527,10 @@ class PluginWorkerSupervisor:
     ) -> object:
         """执行一项工作进程请求并处理其中的宿主回调。"""
         with self._request_lock:
+            if self._retiring and payload.get("type") != "shutdown":
+                raise RuntimeError("plugin owner is retiring; action refused")
+            self._ensure_host_calls_drained()
+            self._bind_workload_action(payload)
             process = self._process
             if process is None or process.poll() is not None:
                 if not allow_restart:
@@ -394,7 +561,7 @@ class PluginWorkerSupervisor:
                     self._handle_log(message)
                     continue
                 if message_type == "runtime_call":
-                    self._handle_runtime_call(message, remaining)
+                    self._handle_runtime_call(message, remaining, action_context=payload)
                     continue
                 if message_type == "outbound":
                     self._handle_outbound(message, remaining)
@@ -410,9 +577,22 @@ class PluginWorkerSupervisor:
                     raise PluginWorkerCrashed("插件工作进程协议响应非法")
                 if message.get("ok") is not True:
                     raise RuntimeError(str(message.get("error") or "插件动作执行失败"))
-                return message.get("result")
+                result = message.get("result")
+                if (payload.get("type") == "action" and payload.get("action") == f"plugin:{self._plugin_id}:cleanup"
+                        and self._supports_attempt_cancellation()):
+                    action_payload = payload.get("payload")
+                    if isinstance(action_payload, dict) and "attempt_id" in action_payload:
+                        identity = {key: action_payload[key] for key in ("job_id", "attempt_id", "attempt_generation")}
+                        if not isinstance(result, dict) or result.get("ok") is not True or result.get("cleaned") is not True or any(result.get(key) != value for key, value in identity.items()):
+                            raise SecurityError("workload cleanup result has no exact proof")
+                        if any(k.startswith("output_") or k in ("reliable_output","logs_incomplete") for k in result):
+                            raise SecurityError("worker must not supply host-only output cleanup proof")
+                        proof=self._runtime_port.record_workload_attempt_cleanup(identity["job_id"], identity["attempt_id"], identity["attempt_generation"])
+                        if isinstance(proof,dict):
+                            result={**result,**proof}
+                return result
 
-    def _handle_runtime_call(self, message: Mapping[str, object], timeout_seconds: float) -> None:
+    def _handle_runtime_call(self, message: Mapping[str, object], timeout_seconds: float, *, action_context=None) -> None:
         """执行显式宿主运行时方法并返回 JSON 结果。"""
         call_id = str(message.get("call_id") or "")
         method = str(message.get("method") or "")
@@ -421,7 +601,29 @@ class PluginWorkerSupervisor:
         if not call_id or not isinstance(args, list) or not isinstance(kwargs, dict):
             self._write_host_error(call_id, "插件运行时调用格式非法")
             return
+        if self._retiring:
+            self._write_host_error(call_id, "plugin owner is retiring; host mutation refused")
+            return
         try:
+            self._ensure_host_calls_drained()
+            if method == "download_files":
+                from node_agent.plugins.guarded_artifact_input import split_input_refs
+                if "guarded_context" in kwargs:
+                    raise SecurityError("worker cannot supply guarded input authority")
+                _, guarded = split_input_refs(kwargs.get("files", []))
+                if guarded:
+                    outer = action_context.get("payload") if isinstance(action_context, dict) else None
+                    if (args or not isinstance(outer, dict) or action_context.get("type") != "action"
+                            or action_context.get("action") != f"plugin:{self._plugin_id}:prepare"
+                            or not self._supports_attempt_cancellation()
+                            or kwargs.get("workload_id") != outer.get("job_id")
+                            or kwargs.get("directory") != "workspace/inputs"
+                            or kwargs.get("files") != outer.get("input_file_refs")
+                            or "attempt_id" not in outer or "attempt_generation" not in outer
+                            or type(outer.get("project_id")) is not str):
+                        raise SecurityError("guarded input does not match signed prepare")
+                    kwargs = {**kwargs, "guarded_context": {k: outer[k] for k in
+                              ("attempt_id", "attempt_generation", "project_id")}}
             result = self._run_on_host_loop(
                 self._invoke_runtime(method, args, kwargs),
                 timeout_seconds,
@@ -444,6 +646,16 @@ class PluginWorkerSupervisor:
         """通过显式 match 注册表调用 NodePluginRuntimePort。"""
         runtime = self._runtime_port
         match method:
+            case "assert_workload_open":
+                result = runtime.assert_workload_open(*args, **kwargs)
+            case "cache_policy":
+                result = await asyncio.to_thread(runtime.cache_policy, *args, **kwargs)
+            case "lease_cache":
+                result = runtime.lease_cache(*args, **kwargs)
+            case "release_cache":
+                result = await asyncio.to_thread(runtime.release_cache, *args, **kwargs)
+            case "publish_cache_ready":
+                result = await asyncio.to_thread(runtime.publish_cache_ready, *args, **kwargs)
             case "resolve_path":
                 result = runtime.resolve_path(*args, **kwargs)
             case "ensure_directory":
@@ -485,6 +697,12 @@ class PluginWorkerSupervisor:
                 result = runtime.run_process(*args, **kwargs)
             case "start_process":
                 result = runtime.start_process(*args, **kwargs)
+            case "start_docker_log_follow":
+                result = runtime.start_docker_log_follow(*args, **kwargs)
+            case "docker_log_follow_status":
+                result = runtime.docker_log_follow_status(*args, **kwargs)
+            case "stop_docker_log_follow":
+                result = runtime.stop_docker_log_follow(*args, **kwargs)
             case "signal_process":
                 result = runtime.signal_process(*args, **kwargs)
             case "probe_process":
@@ -546,6 +764,9 @@ class PluginWorkerSupervisor:
         action = str(outbound.get("action") or "")
         data = outbound.get("data")
         spec = get_all_actions().get(action)
+        if action == f"plugin:{self._plugin_id}:output_frame":
+            self._write_host_error(call_id, "reliable output frames are emitted only by the host capture port")
+            return
         if (
             spec is None
             or spec.owner_plugin_id != self._plugin_id
@@ -594,13 +815,26 @@ class PluginWorkerSupervisor:
                 (str(exc) or type(exc).__name__)[:PLUGIN_ERROR_DETAIL_LIMIT],
             )
 
+    def _ensure_host_calls_drained(self) -> None:
+        self._unfinished_host_calls = [call for call in self._unfinished_host_calls if not call.done()]
+        if self._unfinished_host_calls:
+            raise RuntimeError("previous host operation is still draining; retry after completion")
+
     def _run_on_host_loop(self, awaitable: object, timeout_seconds: float) -> object:
         """在节点主事件循环执行宿主能力，加载阶段则使用临时循环。"""
         if not inspect.isawaitable(awaitable):
             return awaitable
         if self._event_loop is not None and self._event_loop.is_running():
             future = asyncio.run_coroutine_threadsafe(awaitable, self._event_loop)
-            return future.result(timeout=max(1, timeout_seconds))
+            try:
+                return future.result(timeout=max(1, timeout_seconds))
+            except TimeoutError:
+                # A task cancelled while doing to_thread may continue writing. Keep
+                # the exact future alive and reject further owner operations until
+                # it settles; never release lease based on an interrupted waiter.
+                if not future.done():
+                    self._unfinished_host_calls.append(future)
+                raise
         return asyncio.run(awaitable)
 
     def _handle_log(self, message: Mapping[str, object]) -> None:
@@ -825,6 +1059,9 @@ class IsolatedNodePluginProxy:
             payload,
             timeout_seconds=timeout_seconds,
         )
+
+    def reserve_unload(self) -> None:
+        self._supervisor.reserve_unload()
 
     def stop(self) -> None:
         """停止隔离工作进程。"""

@@ -80,6 +80,8 @@ DEFAULT_PLUGIN_RUNTIME_CONFIG = {
     "sandbox_user": "nobody",
     "worker_require_os_sandbox": True,
     "device_access_auto_create_user": False,
+    "python_package_installer": "auto",
+    "python_uv_sha256": "",
 }
 
 
@@ -240,7 +242,10 @@ sandbox_user = "nobody"
 # 默认要求 Linux seccomp 或 macOS sandbox；不可用时拒绝加载插件
 worker_require_os_sandbox = true
 # device.access 目标服务账号不存在时是否允许自动创建系统账号
-device_access_auto_create_user = false"""
+device_access_auto_create_user = false
+python_package_installer = "auto"
+# administrator verifies official uv binary; no automatic installation/download
+python_uv_sha256 = """""
         with open("config.toml", "w",encoding='utf-8') as f:
             f.write(file_data)
         self.__harden_config_permissions()

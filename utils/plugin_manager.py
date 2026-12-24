@@ -147,7 +147,7 @@ VALID_PERMISSIONS = {
     'drift.read', 'drift.write',
     'runtime.workspace', 'runtime.process', 'runtime.artifact.download', 'runtime.artifact.upload',
     'runtime.device.read', 'runtime.device.access', 'runtime.service', 'runtime.system.power',
-    'runtime.user.managed',
+    'runtime.user.managed', 'runtime.docker.logs', 'runtime.docker.artifacts', 'runtime.artifact.guarded_input',
 }
 
 PERMISSION_RISKS = {
@@ -158,7 +158,7 @@ PERMISSION_RISKS = {
     'high': ['node.action.critical', 'command.execute', 'drift.write',
              'runtime.device.access', 'runtime.service', 'runtime.system.power',
              'runtime.user.managed'],
-    'critical': [],
+    'critical': ['runtime.docker.logs', 'runtime.docker.artifacts', 'runtime.artifact.guarded_input'],
 }
 
 PLUGIN_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
@@ -1267,6 +1267,9 @@ class NodePluginManager:
         from node_agent.protocol.actions import unregister_plugin_actions
         from node_agent.rpc.registry import PLUGIN_ACTION_REGISTRY
 
+        plugin = self._plugins.get(plugin_id)
+        if plugin is not None:
+            plugin.reserve_unload()
         plugin = self._plugins.pop(plugin_id, None)
         manifest = self._manifests.pop(plugin_id, None)
 

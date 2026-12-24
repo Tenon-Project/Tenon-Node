@@ -120,9 +120,11 @@ class NodePluginBundleInstaller:
             self._validate_candidate(candidate, payload)
             self._write_metadata(candidate, payload, bundle)
 
+            # Refusal to unload means old runtime/files remain untouched; rollback
+            # must not delete an active owner when no replacement has begun.
+            manager.unload_plugin(payload.plugin_id)
             backup_ready = False
             try:
-                manager.unload_plugin(payload.plugin_id)
                 if had_previous:
                     try:
                         os.replace(target, backup)

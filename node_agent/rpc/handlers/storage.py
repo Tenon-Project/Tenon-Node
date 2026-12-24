@@ -42,6 +42,7 @@ def _storage_config(ctx: RpcNodeContext) -> dict[str, Any]:
         "node_quota_gb",
         "workload_ttl_hours",
         "cache_ttl_hours",
+        "cache_profiles",
         "retained_ttl_days",
         "gc_interval_minutes",
         "min_free_percent",
@@ -75,14 +76,19 @@ def _active_workload_ids(ctx: RpcNodeContext, storage_actions: StorageActions) -
     except ImportError:
         return ()
     root = _resolve_data_root(ctx.config_getter)
-    if not root.is_dir():
-        return ()
     found: list[str] = []
     for runtime in storage_actions.registered_runtimes():
         try:
-            found.extend(str(item) for item in runtime.active_workload_ids())
-        except Exception as exc:
-            logger.warning(f"读取运行时活动负载失败: {type(exc).__name__}: {exc}")
+            found.extend(str(item) for item in runtime.active_storage_workload_ids())
+        except Exception:
+            # A partial inventory cannot authorize data-root cutover or GC.
+            # The original exception may include a private staged input path.
+            raise StorageError("STORAGE_ACTIVITY_UNAVAILABLE",
+                               "节点活动负载清单不可用，已取消存储操作，请稍后重试") from None
+    if not root.is_dir():
+        # Missing/unmounted data root is not proof of drained registered
+        # runtime state; preserve exact active identities from the host.
+        return tuple(dict.fromkeys(found))
     try:
         import psutil
     except ImportError:
