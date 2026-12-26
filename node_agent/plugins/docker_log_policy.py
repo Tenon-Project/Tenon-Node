@@ -40,27 +40,49 @@ def parse_bounded_driver(attrs):
         raise ValueError("formal Docker rotation size outside host policy")
 
 def verify_unrotated_metadata(api,attrs,binding):
-    """Local Linux Engine only; verified canonical path, no symlinks or reads."""
+    """Return whether local metadata proves retained history is unrotated.
+
+    Unavailable VM/non-root metadata does not authorize reading another path.
+    The exact bound Engine stream may still be captured but is incomplete.
+    Never read log contents or accept unsafe metadata paths.
+    """
     parse_bounded_driver(attrs)
     root_text=api.info().get("DockerRootDir")
     if not isinstance(root_text,str) or not root_text.startswith("/") or len(root_text)>512:
         raise ValueError("unavailable trusted Docker root metadata")
     root=Path(root_text)
     path=root/"containers"/binding.container_id/(binding.container_id+"-json.log")
-    if attrs.get("LogPath")!=str(path) or root.resolve(strict=True)!=root:
+    if attrs.get("LogPath")!=str(path):
         raise ValueError("unexpected Docker logger metadata path")
+    try:
+        resolved_root=root.resolve(strict=True)
+    except (FileNotFoundError, PermissionError):
+        return False
+    if resolved_root!=root:
+        raise ValueError("unexpected Docker logger metadata path")
+    allowed_uids={0, os.geteuid()}
     for directory in (root,root/"containers",path.parent):
-        info=directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
-            raise ValueError("unsafe Docker logger metadata directory")
-    info=path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o022:
-        raise ValueError("unsafe Docker logger metadata file")
-    # max-file=2, compress=false; any rotated generation means initial
-    # untruncated history can no longer be independently established.
-    for suffix in (".1",".1.gz"):
         try:
-            (path.parent/(path.name+suffix)).lstat()
+            info=directory.lstat()
+        except (FileNotFoundError, PermissionError):
+            return False
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in allowed_uids or info.st_mode&0o022:
+            raise ValueError("unsafe Docker logger metadata directory")
+    try:
+        info=path.lstat()
+    except (FileNotFoundError, PermissionError):
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in allowed_uids or info.st_nlink!=1 or info.st_mode&0o022:
+        raise ValueError("unsafe Docker logger metadata file")
+    for suffix in (".1", ".1.gz"):
+        try:
+            rotated = (path.parent/(path.name+suffix)).lstat()
         except FileNotFoundError:
             continue
-        raise ValueError("Docker log rotation observed; capture completeness unproven")
+        except PermissionError:
+            return False
+        if (not stat.S_ISREG(rotated.st_mode) or rotated.st_uid not in allowed_uids
+                or rotated.st_nlink != 1 or rotated.st_mode & 0o022):
+            raise ValueError("unsafe rotated Docker logger metadata file")
+        return False
+    return True

@@ -190,7 +190,9 @@ class PluginPermissionTest(TestCase):
         self.assertIn('system.info', PERMISSION_RISKS.get('low', []))
         # 高风险
         self.assertNotIn('process.kill', PERMISSION_RISKS.get('high', []))
-        self.assertEqual(PERMISSION_RISKS.get('critical', []), [])
+        self.assertCountEqual(PERMISSION_RISKS.get('critical', []), [
+            'runtime.artifact.guarded_input', 'runtime.docker.logs', 'runtime.docker.artifacts',
+        ])
 
 
 class PluginPathSecurityTest(TestCase):

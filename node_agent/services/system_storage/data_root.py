@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import stat
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -612,6 +615,107 @@ def _is_link(path: Path) -> bool:
         return True
 
 
+
+_MANAGED_WORKLOAD_OWNER = "training-runner-venv"
+_MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
+
+
+def _workload_attempt_barrier(root: Path, entry: Path) -> str | None:
+    """Return why a host-owned execution directory cannot be reclaimed."""
+    from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
+    from utils.security import SecurityError
+
+    try:
+        owner, scope, job = entry.relative_to(root).parts
+    except ValueError:
+        return None  # historical flat/non-owner scope
+    if scope != "workload":
+        return None
+    required = owner == _MANAGED_WORKLOAD_OWNER
+    descriptors: list[int] = []
+    try:
+        if os.name != "posix":
+            return "workload_cleanup_proof_unavailable" if required or (
+                root / ".host_state" / owner / "workload_attempts"
+            ).exists() else None
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(root, dir_flags)
+        descriptors.append(parent)
+        for component in (".host_state", owner, "workload_attempts"):
+            try:
+                parent = os.open(component, dir_flags, dir_fd=parent)
+            except FileNotFoundError:
+                return "workload_cleanup_proof_unavailable" if required else None
+            descriptors.append(parent)
+            info = os.fstat(parent)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                return "workload_cleanup_proof_unavailable"
+        # A host-owned fence directory also establishes managed scope for other
+        # owners, while generic plugins with no such directory retain legacy GC.
+        key = hashlib.sha256(job.encode()).hexdigest()
+        fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        descriptors.append(fd)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            return "workload_cleanup_proof_unavailable"
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            return "workload_cleanup_proof_unavailable"
+        value = json.loads(raw)
+        required_keys = {"attempt", "generation", "cancelled", "cleaned"}
+        if (type(value) is not dict or set(value) - {"output_mode"} != required_keys
+                or type(value["cancelled"]) is not bool or type(value["cleaned"]) is not bool
+                or value.get("output_mode") not in (None, "none", "legacy", "requested", "admitted")):
+            return "workload_cleanup_proof_unavailable"
+        WorkloadAttemptFence.identity(job, value["attempt"], value["generation"])
+        return None if value["cleaned"] else "workload_cleanup_pending"
+    except (OSError, ValueError, UnicodeError, RuntimeError, SecurityError):
+        return "workload_cleanup_proof_unavailable"
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _mounted_subtree_barrier(entry: Path) -> str | None:
+    """A generic directory reclaimer must never recurse through a mount."""
+    try:
+        target = entry.resolve(strict=True)
+        if sys.platform.startswith("linux"):
+            # The mount table includes bind mounts sharing the same device.
+            # Decode kernel-escaped mountpoint fields before path comparison.
+            with open("/proc/self/mountinfo", "rb") as table:
+                lines = table.readlines()
+            if not lines:
+                return "workload_mount_inventory_unavailable"
+            for line in lines:
+                left, separator, _right = line.partition(b" - ")
+                fields = left.split()
+                if not separator or len(fields) < 6:
+                    return "workload_mount_inventory_unavailable"
+                raw = _MOUNT_ESCAPE.sub(lambda match: bytes((int(match.group(1), 8),)), fields[4])
+                mountpoint = Path(os.fsdecode(raw))
+                if not mountpoint.is_absolute():
+                    return "workload_mount_inventory_unavailable"
+                if mountpoint == target or target in mountpoint.parents:
+                    return "workload_mounted_subtree"
+        else:
+            import psutil
+            partitions = psutil.disk_partitions(all=True)
+            if not partitions:
+                return "workload_mount_inventory_unavailable"
+            for partition in partitions:
+                mountpoint = Path(partition.mountpoint).resolve()
+                if mountpoint == target or target in mountpoint.parents:
+                    return "workload_mounted_subtree"
+            # The native workload quota mount has a fixed child location.
+            if os.path.ismount(entry) or os.path.ismount(entry / "workspace"):
+                return "workload_mounted_subtree"
+        return None
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return "workload_mount_inventory_unavailable"
+
+
 class WorkspaceReclaimer:
     """按 TTL / LRU 回收工作区目录。
 
@@ -678,6 +782,16 @@ class WorkspaceReclaimer:
                     resource_id = entry.name
                     if resource_id in active:
                         skipped_active += 1
+                        if scope == "workload":
+                            reason = _workload_attempt_barrier(self._root, entry)
+                            if reason:
+                                try:
+                                    relevant = ((min_free_percent > 0 and _free_percent(self._root) < min_free_percent)
+                                                or current_time - _resource_mtime(entry) >= ttl)
+                                except OSError:
+                                    relevant = True
+                                if relevant:
+                                    self._note_barrier(errors, reason)
                         continue
                     # 租约对任何 scope 都生效：带租约的目录意味着有外部方
                     # 声明仍在使用，不能因为 scope 是 workload/cache 就删掉。
@@ -703,6 +817,11 @@ class WorkspaceReclaimer:
                     continue
                 if _free_percent(self._root) >= min_free_percent:
                     continue
+            reason = self._deletion_barrier(scope, entry)
+            if reason:
+                skipped_lease += 1
+                self._note_barrier(errors, reason)
+                continue
             # 抢占必须在**计量之前**：``_tree_size`` 会遍历整棵子树
             # （数万文件可达数十秒），计量后再抢占等于把最长的窗口
             # 留给租约方。抢占后立刻复核租约，确认自己真的赢了。
@@ -740,10 +859,17 @@ class WorkspaceReclaimer:
                         lease_protected = False
                         stale_claim = True
                     elif existed and self._may_delete_locked(entry):
-                        shutil.rmtree(entry)
-                        deleted = True
-                        lease_protected = False
-                        stale_claim = False
+                        reason = self._deletion_barrier(scope, entry)
+                        if reason:
+                            self._note_barrier(errors, reason)
+                            deleted = False
+                            lease_protected = True
+                            stale_claim = False
+                        else:
+                            shutil.rmtree(entry)
+                            deleted = True
+                            lease_protected = False
+                            stale_claim = False
                     else:
                         deleted = False
                         # 区分"被租约保护"与"被活写入方保护"，让统计
@@ -778,6 +904,19 @@ class WorkspaceReclaimer:
             skipped_lease=skipped_lease,
             errors=tuple(errors[:32]),
         )
+
+    def _deletion_barrier(self, scope: str, entry: Path) -> str | None:
+        if scope == "workload":
+            reason = _workload_attempt_barrier(self._root, entry)
+            if reason:
+                return reason
+        return _mounted_subtree_barrier(entry)
+
+    @staticmethod
+    def _note_barrier(errors: list[str], reason: str) -> None:
+        if reason not in errors:
+            errors.append(reason)
+            _LOGGER.warning("工作区回收保留: %s", reason)
 
     @staticmethod
     def _may_delete_locked(entry: Path) -> bool:

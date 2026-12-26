@@ -19,6 +19,7 @@ import signal as signal_module
 import sys
 import time
 import tempfile
+import threading
 import zipfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -36,11 +37,12 @@ from node_agent.plugins.device_runtime import (
 )
 from node_agent.plugins.power_runtime import SystemPowerController
 from node_agent.plugins.native_process import LaunchRequest, READY_PREFIX
-from node_agent.plugins.reliable_output import (Execution, ReliableProcessOutput, CHAIN_SEED, chain_step,
+from node_agent.plugins.reliable_output import (Execution, ReliableProcessOutput, SpoolFull, CHAIN_SEED, chain_step,
     completed_output_receipt, completed_output_status, existing_output_executions, prune_completed_journal)
 from node_agent.plugins.output_envelope import seal_output, validate_public_key
 from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
-from node_agent.plugins.process_cgroup_resources import read_workload_memory_limit
+from node_agent.plugins.workload_quiescence import read_receipt as read_quiescence_receipt, write_receipt as write_quiescence_receipt, verify_linux_workload_empty
+from node_agent.plugins.process_cgroup_resources import read_workload_cgroup_resources
 from node_agent.plugins.runtime_capabilities import validate_runtime_capabilities
 from node_agent.plugins.runtime_contracts import DeviceEnumerationResult
 from node_agent.plugins import owner_cache_policy as _cache
@@ -129,6 +131,18 @@ _TERMINATE_GRACE_SECONDS = 2
 # 进程资源采样的最小间隔：宿主每次 probe 都会读取一次 /proc，过密的探测
 # 会把统计噪声当成真实波动，也会放大节点开销。
 _RESOURCE_SAMPLE_MIN_INTERVAL_SECONDS = 1.0
+_RESOURCE_SAMPLE_MAX_INTERVAL_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class _WorkloadCPUSample:
+    identity: object
+    cpu_seconds: float
+    observed_at: float
+    last_seen_cpu_seconds: float
+    last_seen_at: float
+    rate: float | None = None
+    window_started_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +164,7 @@ class _TerminalProcess:
     finished_at: float | None
     status: str
     output_receipt: dict[str, object] | None = None
+    output_handle: str | None = None
 
 
 class NodePluginRuntimePort:
@@ -230,8 +245,9 @@ class NodePluginRuntimePort:
         self._output_admission_lock=asyncio.Lock()
         self._docker_log_follow = None
         self._docker_log_lock = asyncio.Lock()
-        # 进程 CPU 差分基准：pid -> (累计 CPU 秒, 单调时钟时刻)，仅用于本地计算。
-        self._process_cpu_samples: dict[int, tuple[float, float]] = {}
+        # 工作负载 CPU 差分基准包含受信 cgroup inode，避免 PID 重用。
+        self._process_cpu_samples_lock = threading.Lock()
+        self._process_cpu_samples: dict[int, _WorkloadCPUSample] = {}
         self._artifact_ledger = VerifiedArtifactLedger(
             owner_root=self._root,
             host_state_dir=self._host_state_dir,
@@ -691,6 +707,11 @@ class NodePluginRuntimePort:
         self._attempt_fence.identity(job_id, attempt_id, generation)
         with self._attempt_fence.lock:
             previous = self._attempt_fence.read(job_id)
+            durable_terminal = read_quiescence_receipt(self._attempt_fence.root, job_id)
+            if (action in {"prepare", "launch"} and durable_terminal is not None
+                    and (durable_terminal["receipt"]["attempt_id"], durable_terminal["receipt"]["generation"])
+                    == (attempt_id, generation)):
+                raise SecurityError("quiesced workload attempt cannot reopen")
             active = job_id in self.active_workload_ids() or self._attempt_fence.foreground_unresolved(job_id)
             marker = self._closed_workload_path(job_id)
             if action != "cleanup" and (marker.exists() or marker.is_symlink()):
@@ -1918,7 +1939,12 @@ class NodePluginRuntimePort:
         if self._cache_policy:
             with self._attempt_fence.lock:
                 self.assert_workload_open(workload_id)
-                if self._attempt_fence.read(workload_id) is not None:
+                current = self._attempt_fence.read(workload_id)
+                terminal = read_quiescence_receipt(self._attempt_fence.root, workload_id)
+                if (current is not None and terminal is not None
+                        and current[:2] == (terminal["receipt"]["attempt_id"], terminal["receipt"]["generation"])):
+                    raise SecurityError("quiesced workload cannot start foreground processes")
+                if current is not None:
                     foreground_marker = self._attempt_fence.begin_foreground(workload_id)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -2338,6 +2364,12 @@ class NodePluginRuntimePort:
         self._require_capability("process.isolation")
         if self._cache_policy:
             self.assert_workload_open(workload_id)
+            with self._attempt_fence.lock:
+                current = self._attempt_fence.read(workload_id)
+                terminal = read_quiescence_receipt(self._attempt_fence.root, workload_id)
+                if (current is not None and terminal is not None
+                        and current[:2] == (terminal["receipt"]["attempt_id"], terminal["receipt"]["generation"])):
+                    raise SecurityError("quiesced workload cannot start background processes")
         full_output_action = self._outbound_action(output_action)
         full_state_action = self._outbound_action(state_action)
         arguments = self._validate_argv(argv)
@@ -2739,6 +2771,70 @@ class NodePluginRuntimePort:
             except psutil.NoSuchProcess:
                 continue
 
+    def _durable_quiescence_probe(self, workload_id: str, pid: int) -> dict | None:
+        if not self._cache_policy:
+            return None
+        with self._attempt_fence.lock:
+            bound = self._attempt_fence.read(workload_id)
+            saved = read_quiescence_receipt(self._attempt_fence.root, workload_id)
+            if not bound or saved is None:
+                return None
+            proof = saved["receipt"]
+            if (proof["attempt_id"], proof["generation"]) != bound[:2] or proof["pid"] != pid:
+                return None
+        # The durable receipt predates any PID reuse and contains immutable capture
+        # boundaries; only delivery ACK may continue advancing.
+        active = self._reliable_outputs.get((workload_id, proof["exec_handle_id"]))
+        if active is not None:
+            output = active.status()
+        else:
+            output = completed_output_status(self._host_state_dir,
+                Execution(self._plugin_id, workload_id, proof["exec_handle_id"]))
+        if output is None:
+            output = {"final_seq": proof["output_final_seq"], "ack_seq": saved["ack"],
+                      "capture_incomplete": proof["output_capture_incomplete"],
+                      "logs_incomplete": proof["output_capture_incomplete"] or saved["ack"] < proof["output_final_seq"]}
+        if (output.get("final_seq") != proof["output_final_seq"]
+                or output.get("capture_incomplete") != proof["output_capture_incomplete"]):
+            raise SecurityError("durable workload output receipt differs")
+        return {"pid": pid, "status": proof["status"], "exit_code": proof["exit_code"],
+                "finished_at": proof["finished_at"], **self._output_receipt_fields(output),
+                "workload_quiescent": True, "quiescence_receipt": proof,
+                "cpu_usage_pct": None, "memory_used_bytes": None, "memory_limit_bytes": None}
+
+    async def _record_compute_quiescence(self, workload_id, pid, process, unit, reliable, receipt, status, finished_at):
+        """Only positive, exact systemd/kernel/account evidence can release compute."""
+        if (not self._cache_policy or not unit or reliable is None or receipt is None
+                or process.returncode is None or type(pid) is not int or pid < 1
+                or receipt.get("capture_closed") is not True):
+            return None
+        try:
+            # Stop must actually succeed. Failures leave the proof absent even if
+            # the launcher has returned or the PID has since been reused.
+            await self._control_systemd(unit)
+            await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id,
+                                    owner_plugin_id=self._plugin_id)
+            if not await asyncio.to_thread(verify_linux_workload_empty, self._plugin_id, workload_id, unit):
+                return None
+            with self._attempt_fence.lock:
+                bound = self._attempt_fence.read(workload_id)
+                if (not bound or bound[0] != reliable.identity.handle
+                        or reliable.identity.job != workload_id or reliable.identity.owner != self._plugin_id
+                        or self._attempt_fence.foreground_unresolved(workload_id)
+                        or any(job == workload_id for job, _ in self._foreground_processes.values())
+                        or any(key != pid and tracked.workload_id == workload_id for key, tracked in self._processes.items())):
+                    return None
+                proof = {"version": 1, "workload_id": workload_id, "exec_handle_id": bound[0],
+                         "attempt_id": bound[0], "generation": bound[1], "pid": pid,
+                         "finished_at": max(int(finished_at), int(time.time())), "status": status, "exit_code": process.returncode,
+                         "output_final_seq": receipt["final_seq"],
+                         "output_capture_incomplete": receipt["capture_incomplete"]}
+                write_quiescence_receipt(self._attempt_fence.root, proof, receipt["ack_seq"])
+                return proof
+        except Exception:
+            logging.getLogger(__name__).warning("workload quiescence not proven; no early resource release")
+            return None
+
     async def probe_process(self, workload_id: str, pid: int) -> dict[str, object]:
         """探测 owner 管理的后台进程状态与资源用量。
 
@@ -2749,6 +2845,9 @@ class NodePluginRuntimePort:
         """
         self._require("runtime.process")
         self._require_capability("process.managed")
+        durable = self._durable_quiescence_probe(str(workload_id), int(pid))
+        if durable is not None:
+            return durable
         tracked = self._processes.get(int(pid))
         if tracked is not None:
             if tracked.workload_id != str(workload_id):
@@ -2771,12 +2870,27 @@ class NodePluginRuntimePort:
         if terminal is not None:
             if terminal.workload_id != str(workload_id):
                 raise PermissionError("进程不属于当前工作负载")
+            receipt_fields = terminal.output_receipt or {}
+            if terminal.output_handle:
+                active = self._reliable_outputs.get((terminal.workload_id, terminal.output_handle))
+                if active is not None:
+                    receipt_fields = self._output_receipt_fields(active.status())
+                else:
+                    try:
+                        completed = completed_output_status(
+                            self._host_state_dir,
+                            Execution(self._plugin_id, terminal.workload_id, terminal.output_handle),
+                        )
+                    except Exception:
+                        completed = None
+                    if completed is not None:
+                        receipt_fields = self._output_receipt_fields(completed)
             return {
                 "pid": int(pid),
                 "status": terminal.status,
                 "exit_code": terminal.exit_code,
                 "finished_at": terminal.finished_at,
-                **(terminal.output_receipt or {}),
+                **receipt_fields,
                 "cpu_usage_pct": None,
                 "memory_used_bytes": None,
                 "memory_limit_bytes": None,
@@ -3421,6 +3535,10 @@ class NodePluginRuntimePort:
             bound = self._attempt_fence.read(workload_id)
             if not bound or bound[0] != handle or bound[2] or bound[3]:
                 raise SecurityError("reliable process output is not bound to current open host attempt")
+            durable_terminal = read_quiescence_receipt(self._attempt_fence.root, workload_id)
+            if (durable_terminal is not None
+                    and (durable_terminal["receipt"]["attempt_id"], durable_terminal["receipt"]["generation"]) == bound[:2]):
+                raise SecurityError("quiesced workload output cannot reopen")
         await asyncio.to_thread(self._read_output_envelope_key, workload_id, handle)
         if (workload_id, handle) in self._reliable_outputs:
             raise SecurityError("reliable output already owns this execution")
@@ -3647,22 +3765,87 @@ class NodePluginRuntimePort:
             self._schedule_output_replay(output)
         return result
 
-    async def _capture_reliable_process_output(self, process, output):
+    async def _capture_reliable_process_output(self, process, output) -> None:
+        """Capture bounded small-write batches without weakening the durable spool."""
+        first_window_seconds = 0.025
+        steady_window_seconds = 0.350
+        pending_window_seconds = 1.250
+        backlogged_window_seconds = 3.500
+        idle_seconds = 1.0
+
+        def coalesce_window(last_flush: float | None, now: float) -> float:
+            if last_flush is None:
+                return first_window_seconds
+            status = output.status()
+            pending_frames = status["final_seq"] - status["ack_seq"]
+            if pending_frames >= 3:
+                return backlogged_window_seconds
+            if pending_frames:
+                return pending_window_seconds
+            if now - last_flush >= idle_seconds:
+                return first_window_seconds
+            return steady_window_seconds
+
+        def split_utf8_tail(data: bytes) -> tuple[bytes, bytes]:
+            for pos in range(max(0, len(data) - 3), len(data)):
+                first = data[pos]
+                width = 2 if 0xC2 <= first <= 0xDF else 3 if 0xE0 <= first <= 0xEF else 4 if 0xF0 <= first <= 0xF4 else 0
+                if width and len(data) - pos < width and all(0x80 <= v <= 0xBF for v in data[pos + 1:]):
+                    return data[:pos], data[pos:]
+            return data, b""
+
         async def forward(stream, reader):
             pending = b""
-            while chunk := await reader.read(_OUTPUT_CHUNK_BYTES - len(pending)):
-                chunk = pending + chunk
-                pending = b""
-                for pos in range(max(0, len(chunk) - 3), len(chunk)):
-                    first = chunk[pos]
-                    width = 2 if 0xC2 <= first <= 0xDF else 3 if 0xE0 <= first <= 0xEF else 4 if 0xF0 <= first <= 0xF4 else 0
-                    if width and len(chunk) - pos < width and all(0x80 <= v <= 0xBF for v in chunk[pos+1:]):
-                        pending, chunk = chunk[pos:], chunk[:pos]
-                        break
+            buffered = bytearray()
+            loop = asyncio.get_running_loop()
+            flush_deadline = 0.0
+            last_flush: float | None = None
+
+            async def flush_buffered() -> None:
+                nonlocal pending, flush_deadline, last_flush
+                if not buffered:
+                    return
+                raw = bytes(buffered)
+                buffered.clear()
+                flush_deadline = 0.0
+                chunk, tail = split_utf8_tail(raw)
+                pending = tail
                 if chunk:
                     await output.append(stream, chunk)
+                    last_flush = loop.time()
+
+            while True:
+                max_read = _OUTPUT_CHUNK_BYTES - len(pending) - len(buffered)
+                if max_read <= 0:
+                    await flush_buffered()
+                    continue
+                if buffered:
+                    remaining = flush_deadline - loop.time()
+                    if remaining <= 0:
+                        await flush_buffered()
+                        continue
+                    try:
+                        chunk = await asyncio.wait_for(reader.read(max_read), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        await flush_buffered()
+                        continue
+                else:
+                    chunk = await reader.read(max_read)
+                if not chunk:
+                    break
+                if not buffered:
+                    if pending:
+                        buffered.extend(pending)
+                        pending = b""
+                    now = loop.time()
+                    flush_deadline = now + coalesce_window(last_flush, now)
+                buffered.extend(chunk)
+                if len(buffered) >= _OUTPUT_CHUNK_BYTES:
+                    await flush_buffered()
+            await flush_buffered()
             if pending:
                 await output.append(stream, pending)
+
         tasks = [asyncio.create_task(forward(name, reader)) for name, reader in (
             ("stdout", process.stdout), ("stderr", process.stderr),
         ) if reader is not None]
@@ -3672,7 +3855,6 @@ class NodePluginRuntimePort:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-
     async def _stream_process_output(self, process, action, context) -> None:
         async def forward(stream, reader):
             sequence = 0
@@ -3716,15 +3898,21 @@ class NodePluginRuntimePort:
         timed_out = False
         finished_at = None
         capture_incomplete = False
+        capture_failed = False
         receipt = None
         tracked_pid = process_id if process_id is not None else process.pid
         try:
             try:
-                await asyncio.wait_for(
-                    self._capture_reliable_process_output(process, reliable) if reliable is not None
-                    else self._stream_process_output(process, output_action, event_context),
-                    timeout=timeout_seconds,
-                )
+                if reliable is not None:
+                    await asyncio.wait_for(
+                        self._capture_reliable_process_output(process, reliable),
+                        timeout=timeout_seconds,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        self._stream_process_output(process, output_action, event_context),
+                        timeout=timeout_seconds,
+                    )
             except asyncio.TimeoutError:
                 timed_out = True
                 capture_incomplete = reliable is not None
@@ -3733,26 +3921,48 @@ class NodePluginRuntimePort:
                 await self._terminate_process(process)
                 if native:
                     await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id, owner_plugin_id=self._plugin_id)
+            except SpoolFull:
+                # Authenticated ACK backpressure already expired. Never keep a
+                # formal training workload running with unprotected output.
+                capture_incomplete = True
+                capture_failed = True
+                logging.getLogger(__name__).warning(
+                    "reliable output spool capacity exhausted; stopping workload=%s pid=%s",
+                    workload_id, tracked_pid,
+                )
+                if systemd_unit:
+                    await self._control_systemd(systemd_unit)
+                await self._terminate_process(process)
             except Exception:
                 if reliable is None:
                     raise
                 capture_incomplete = True
+                capture_failed = True
                 if systemd_unit:
                     await self._control_systemd(systemd_unit)
                 await self._terminate_process(process)
             finished_at = time.time()
+            quiescent = None
+            terminal_status = "timeout" if timed_out else "failed" if capture_failed else self._status_from_exit(process.returncode)
             if reliable is not None:
+                # Seal capture before waiting on delivery. Compute proof is durable
+                # immediately after its independent systemd/kernel verification.
+                receipt = await reliable.finish_capture(incomplete=capture_incomplete, timeout_seconds=0)
+                quiescent = await self._record_compute_quiescence(
+                    workload_id, tracked_pid, process, systemd_unit, reliable, receipt, terminal_status, finished_at)
                 receipt = await reliable.finish_capture(incomplete=capture_incomplete, timeout_seconds=60)
             data = dict(event_context)
             data.update({
                 "workload_id": workload_id,
                 "pid": tracked_pid,
-                "status": "timeout" if timed_out else self._status_from_exit(process.returncode),
+                "status": "timeout" if timed_out else "failed" if capture_failed else self._status_from_exit(process.returncode),
                 "exit_code": process.returncode,
                 "finished_at": finished_at,
             })
             if receipt is not None:
                 data.update(self._output_receipt_fields(receipt))
+            if quiescent is not None:
+                data.update(workload_quiescent=True, quiescence_receipt=quiescent, finished_at=quiescent["finished_at"])
             await self._websocket.websocket_send_json({"action": state_action, "data": data})
         finally:
             if reliable is not None:
@@ -3779,8 +3989,9 @@ class NodePluginRuntimePort:
                         process_id = int(tracked_pid)
                         self._terminal_processes[process_id] = _TerminalProcess(
                             workload_id, process.returncode, finished_at,
-                            "timeout" if timed_out else self._status_from_exit(process.returncode),
+                            "timeout" if timed_out else "failed" if capture_failed else self._status_from_exit(process.returncode),
                             self._output_receipt_fields(receipt) if receipt is not None else None,
+                            reliable.identity.handle if reliable is not None else None,
                         )
                         while len(self._terminal_processes) > 1024:
                             self._terminal_processes.pop(next(iter(self._terminal_processes)))
@@ -3896,60 +4107,42 @@ class NodePluginRuntimePort:
         return "completed" if exit_code == 0 else "failed"
 
     def _sample_process_resources(self, pid: int, systemd_unit: str = "") -> dict[str, object]:
-        """采样本运行时拥有的进程 CPU 与内存用量。
-
-        返回三个可选字段；psutil 不可用、进程已退出或无权限读取时统一为
-        ``None``。CPU 使用率按两次 probe 之间的实际 CPU 时间差计算，因此首次
-        采样返回 ``None``，第二次开始才有意义的值。
-        """
-        empty = {
-            "cpu_usage_pct": None,
-            "memory_used_bytes": None,
-            "memory_limit_bytes": None,
-        }
-        memory_limit = None
-        if systemd_unit:
-            # READY 由受信 launcher 报告实际子进程 PID，而不是外层 systemd-run PID。
-            owned, memory_limit = read_workload_memory_limit(pid, systemd_unit)
-            if not owned:
-                return empty
-        try:
-            import psutil
-        except Exception:
+        """Return workload-wide accounting only when the managed unit can be verified."""
+        empty = {"cpu_usage_pct": None, "memory_used_bytes": None, "memory_limit_bytes": None}
+        snapshot = read_workload_cgroup_resources(pid, systemd_unit)
+        if snapshot is None:
+            with self._process_cpu_samples_lock:
+                self._process_cpu_samples.pop(pid, None)
             return empty
-
-        if systemd_unit:
-            # 进程在读取期间退出或 PID 被重用时，不把其他任务的资源当作本任务采样。
-            owned, memory_limit = read_workload_memory_limit(pid, systemd_unit)
-            if not owned:
-                return empty
-        try:
-            process = psutil.Process(int(pid))
-            with process.oneshot():
-                times = process.cpu_times()
-                memory_info = process.memory_info()
-        except Exception:
-            return empty
-
+        identity = snapshot.pop("identity")
+        cpu_seconds = snapshot.pop("cpu_seconds")
         now = time.monotonic()
-        cpu_seconds = float(times.user) + float(times.system)
         cpu_usage_pct = None
-        previous = self._process_cpu_samples.get(int(pid))
-        if previous is not None:
-            previous_cpu, previous_ts = previous
-            elapsed = now - previous_ts
-            delta_cpu = cpu_seconds - previous_cpu
-            # 进程重启或时钟回退会得到负差值，此时跳过本次而不是报假值。
-            if elapsed >= _RESOURCE_SAMPLE_MIN_INTERVAL_SECONDS and delta_cpu >= 0:
-                cpu_usage_pct = delta_cpu / elapsed * 100.0
-        self._process_cpu_samples[int(pid)] = (cpu_seconds, now)
-
-        memory_used = int(memory_info.rss) if memory_info is not None else None
-        return {
-            "cpu_usage_pct": cpu_usage_pct,
-            "memory_used_bytes": memory_used,
-            "memory_limit_bytes": memory_limit,
-        }
+        with self._process_cpu_samples_lock:
+            previous = self._process_cpu_samples.get(pid)
+            if cpu_seconds is None:
+                self._process_cpu_samples.pop(pid, None)
+            elif (previous is None or identity != previous.identity
+                  or now < previous.last_seen_at or cpu_seconds < previous.last_seen_cpu_seconds
+                  or now - previous.observed_at > _RESOURCE_SAMPLE_MAX_INTERVAL_SECONDS):
+                self._process_cpu_samples[pid] = _WorkloadCPUSample(identity, cpu_seconds, now, cpu_seconds, now)
+            else:
+                elapsed = now - previous.observed_at
+                if elapsed >= _RESOURCE_SAMPLE_MIN_INTERVAL_SECONDS:
+                    cpu_usage_pct = (cpu_seconds - previous.cpu_seconds) / elapsed * 100.0
+                    self._process_cpu_samples[pid] = _WorkloadCPUSample(
+                        identity, cpu_seconds, now, cpu_seconds, now, cpu_usage_pct, previous.observed_at,
+                    )
+                else:
+                    # Duplicate probes within one second use the last measured window.
+                    # Preserve the original baseline and independently fence counter rollback.
+                    if previous.rate is not None and previous.window_started_at is not None:
+                        cpu_usage_pct = previous.rate
+                    self._process_cpu_samples[pid] = _WorkloadCPUSample(
+                        identity, previous.cpu_seconds, previous.observed_at, cpu_seconds, now,
+                        previous.rate, previous.window_started_at,
+                    )
+        return {"cpu_usage_pct": cpu_usage_pct, "resource_scope": "cgroup", **snapshot}
 
     def _restricted_env(
         self,
@@ -4016,6 +4209,9 @@ class NodePluginRuntimePort:
                 f"--property=MemoryMax={memory_mb}M",
                 f"--property=TasksMax={pids_limit}",
                 "--property=IOAccounting=yes",
+                "--property=CPUAccounting=yes",
+                "--property=MemoryAccounting=yes",
+                "--property=IPAccounting=yes",
                 "--property=PrivateTmp=yes",
                 "--property=ProtectSystem=strict",
                 f"--property=ReadWritePaths={self._systemd_path(cwd)}",

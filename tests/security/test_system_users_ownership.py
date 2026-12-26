@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 
 import pytest
@@ -236,3 +237,40 @@ def test_gc_only_releases_proven_stale_job_references(
             remaining.save()
             assert platform.username in service.collect_garbage()["reclaimed"]
         assert R.get_by_username(platform.username) is None
+
+
+def test_gc_retains_exact_durable_pending_account_after_full_ack_and_restart(owner_service, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from node_agent.rpc.handlers.storage import build_context_storage_actions, _active_workload_ids
+    from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
+    from node_agent.plugins.workload_quiescence import write_receipt
+
+    service, backend = owner_service
+    owner = "training-runner-venv"
+    pending = _job(owner, "pending-old")
+    unrelated = _job(owner, "no-workspace")
+    for record in (pending, unrelated):
+        record.created_at = record.last_active_at = time.time() - 1000 * 3600
+        record.save()
+    root = tmp_path / "runtime"
+    workspace = root / owner / "workload" / "pending-old"
+    workspace.mkdir(parents=True)
+    f = WorkloadAttemptFence(root / ".host_state" / owner / "workload_attempts")
+    handle = "dispatch-"+"a"*64
+    f.bind("pending-old",handle,1,action="prepare",active=False)
+    write_receipt(f.root,{"version":1,"workload_id":"pending-old","exec_handle_id":handle,"attempt_id":handle,
+        "generation":1,"pid":1,"finished_at":int(time.time()),"status":"completed","exit_code":0,
+        "output_final_seq":1,"output_capture_incomplete":False},1)
+    past=time.time()-86400*10
+    os.utime(workspace,(past,past))
+    # Host process observations are deliberately empty after restart; a reused PID
+    # does not prove or invalidate the persisted owner/attempt binding.
+    monkeypatch.setattr(service, "_account_has_processes", lambda _username: False)
+    ctx=SimpleNamespace(config_getter=lambda:{"plugin_runtime":{"data_root":str(root)}})
+    actions=build_context_storage_actions(ctx)
+    report=service.collect_garbage(active_workloads=_active_workload_ids(ctx,actions))
+    assert pending.username not in report["reclaimed"] and R.get_by_username(pending.username) is not None
+    assert unrelated.username in report["reclaimed"]
+    f.mark_cleaned("pending-old",handle,1)
+    report=service.collect_garbage(active_workloads=_active_workload_ids(ctx,actions))
+    assert pending.username in report["reclaimed"] and R.get_by_username(pending.username) is None

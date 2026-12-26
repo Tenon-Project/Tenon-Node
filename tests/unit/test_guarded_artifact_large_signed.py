@@ -1,0 +1,227 @@
+
+import asyncio
+import base64
+import importlib.util
+import os
+import sys
+from pathlib import Path
+import pytest
+
+from node_agent.plugins.runtime_port import NodePluginRuntimePort
+from node_agent.plugins.process_runtime import PluginWorkerSupervisor
+from node_agent.protocol.actions import register_plugin_actions, unregister_plugin_actions
+from utils.security import SecurityError
+
+NODE="11111111-1111-1111-1111-111111111111"
+JOB="22222222-2222-2222-2222-222222222222"
+A="dispatch-"+"a"*64
+B="dispatch-"+"b"*64
+OWNER="training-runner-venv"
+ACTION=f"plugin:{OWNER}:output_frame"
+ACK=f"plugin:{OWNER}:output_ack"
+SECRET="synthetic Node Panel encryption secret for isolated checks"
+
+def panel_module():
+    path=os.environ.get("TENON_TEST_PANEL_ENVELOPE")
+    if not path: pytest.skip("exact Panel envelope source required")
+    spec=importlib.util.spec_from_file_location("isolated_panel_envelope",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, monkeypatch):
+    asyncio.run(_signed_worker_roundtrip(tmp_path,monkeypatch))
+
+async def _signed_worker_roundtrip(tmp_path, monkeypatch):
+    """Actual signed bundle, isolated worker IPC, real child pipes, AEAD, typed RPC ACK.
+    The platform account/systemd wrapper alone is replaced in this macOS fixture.
+    Existing Linux native isolation security tests cover the actual wrapper.
+    """
+    import hashlib
+    import io
+    import json
+    import tarfile
+    import time
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+    from node_agent.plugins.bundle_installer import NodePluginBundleInstaller
+    from node_agent.plugins.bundle_trust import canonical_bundle_signature_payload
+    from node_agent.protocol.parsers import parse_plugin_sync
+    from node_agent.rpc.handlers.plugins import _invoke_plugin_core
+    from utils.plugin_manager import NodePluginManager
+    panel=panel_module()
+    # Mac External ancestors cannot simulate Linux root ownership; only those
+    # preexisting outer directories get fixture stat normalization.
+    original_stat=Path.stat
+    outer=set(tmp_path.parents)
+    def trusted_ancestor(path,*args,**kwargs):
+        info=original_stat(path,*args,**kwargs)
+        if path in outer:
+            values=list(info);values[0]&=~0o022;values[4]=0
+            return os.stat_result(values)
+        return info
+    monkeypatch.setattr(Path,"stat",trusted_ancestor)
+    private=MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
+    pubkey=base64.b64encode(private.public_key().public_bytes_raw()).decode()
+    child="import sys,time,pathlib,os;out=pathlib.Path('outputs');(out/'native'/'weights').mkdir(parents=True);(out/'native'/'weights'/'best.pt').write_bytes(os.urandom(5431635));(out/'native'/'weights'/'last.pt').write_bytes(os.urandom(5431635));(out/'native'/'results.csv').write_bytes(b'epoch,metric\\n'+b'1,0.25\\n'*50);sys.stdout.buffer.write(bytes.fromhex('1b5b33316d66697273740d'));sys.stdout.flush();time.sleep(.5);sys.stderr.buffer.write(bytes.fromhex('6572720a'));sys.stderr.flush();time.sleep(.2);sys.stdout.buffer.write(bytes.fromhex('6c6173741b5b306d0a'));sys.stdout.flush()"
+    handler=(
+        "from utils.plugin_manager import NodePluginBase\n"
+        "class SignedOutputFixture(NodePluginBase):\n"
+        "    async def prepare(self,payload):\n"
+        "        self.runtime.ensure_directory('workload',payload['job_id'],'workspace/outputs')\n"
+        "        self.runtime.write_json('workload',payload['job_id'],'runtime.json',{'working_dir':'workspace'})\n"
+        "        return {'ok':True}\n"
+        "    async def launch(self,payload):\n"
+        "        return await self.runtime.start_process(workload_id=payload['job_id'],argv=(self.runtime.host_executable('python'),'-u','-c',"+repr(child)+"),cwd='workspace',env={},timeout_seconds=10,output_action='output_frame',state_action='state_changed',event_context={'job_id':payload['job_id'],'request_id':payload['attempt_id'],'phase':'launch'},isolation={'mode':'restricted','env_allowlist':[]},reliable_output=True)\n"
+        "    async def cleanup(self,payload):\n"
+        "        await self.runtime.cleanup_workload(payload['job_id'])\n"
+        "        return {'ok':True,'cleaned':True,'job_id':payload['job_id'],'attempt_id':payload['attempt_id'],'attempt_generation':payload['attempt_generation']}\n"
+        "    async def cancel_prepare(self,payload):\n"
+        "        raise ValueError('host-only cancellation')\n"
+        "    async def output_ack(self,payload):\n"
+        "        raise ValueError('ACK must use host fast lane')\n"
+        "    async def collect_manifest(self,payload):\n"
+        "        raise ValueError('host-only artifact manifest')\n"
+        "    async def collect_chunk(self,payload):\n"
+        "        raise ValueError('host-only artifact chunk')\n"
+    )
+    def action(name,direction,handler=None,version=8):
+        item={"name":name,"direction":direction,"critical":True,"channel":"command","protocol_version":version}
+        if handler:item["handler"]=handler
+        return item
+    manifest={"id":OWNER,"name":"Signed reliable output fixture","version":"1.0.0",
+       "permissions":["node.action","node.action.critical","runtime.workspace","runtime.process","runtime.artifact.upload"],
+       "runtime_capabilities":["workspace","process.exec","process.managed","process.isolation","cache.managed","process.reliable_output","artifact.upload"],
+       "node_actions":[action("prepare","panel_to_node","prepare"),action("launch","panel_to_node","launch"),
+           action("cleanup","panel_to_node","cleanup"),action("cancel_prepare","panel_to_node","cancel_prepare"),action("output_ack","panel_to_node","output_ack"),
+           action("output_frame","node_to_panel"),action("state_changed","node_to_panel",version=9),
+           action("collect_manifest","panel_to_node","collect_manifest"),action("collect_chunk","panel_to_node","collect_chunk")]}
+    buf=io.BytesIO()
+    with tarfile.open(fileobj=buf,mode="w:gz") as archive:
+        for name,raw in (("plugin.json",json.dumps(manifest).encode()),("handler.py",handler.encode())):
+            meta=tarfile.TarInfo(name);meta.size=len(raw);meta.mode=0o644;archive.addfile(meta,io.BytesIO(raw))
+    bundle=buf.getvalue();issued=int(time.time())
+    sync_payload={"plugin_id":OWNER,"version":"1.0.0","bundle_url":"https://objects.invalid/reliable-fixture.tar.gz",
+         "sha256":hashlib.sha256(bundle).hexdigest(),"size_bytes":len(bundle),"archive_format":"tar.gz",
+         "sync_request_id":"b445ac48-69e3-4aa0-8f21-6f666ec0eb99","signature_schema":"tenon.node-plugin-bundle.v2",
+         "signature_scheme":"ml-dsa-87","signing_key_id":"test-publisher","bundle_signature":base64.b64encode(bytes(4627)).decode(),
+         "signature_issued_at":issued,"signature_expires_at":issued+3600}
+    sync_payload["bundle_signature"]=base64.b64encode(private.sign(canonical_bundle_signature_payload(parse_plugin_sync(sync_payload)))).decode()
+    manager=NodePluginManager();manager._plugins_dir=str(tmp_path/"plugins")
+    cfg={"server":{"node_uuid":NODE},"safe":{"load_plugins":True},"plugin_runtime":{
+        "trusted_signing_keys":[f"test-publisher:{pubkey}"],"data_root":str(tmp_path/"data"),"worker_require_os_sandbox":os.name!="nt",
+        "cache_profiles":{OWNER:{"path":str(tmp_path/"cache")}}}}
+    frames=[];first=asyncio.Event();terminal=asyncio.Event()
+    class Bridge:
+        async def websocket_send_json(self,msg):
+            if msg.get("action")==ACTION:
+                body=panel.open_output(NODE,ACTION,msg["data"],secrets=[SECRET]);frames.append(body);first.set()
+                seq=body["seq"]
+                ok,proof,error=await _invoke_plugin_core(OWNER,ACK,{"request_id":f"{A}-ack-{seq}","job_id":JOB,
+                    "handle_id":A,"through_seq":seq},timeout_seconds=3)
+                assert ok and proof["ack_global_seq"]>=seq and not error
+            elif msg.get("action")==f"plugin:{OWNER}:state_changed":
+                terminal.set()
+    bridge=Bridge()
+    installer=NodePluginBundleInstaller(plugins_root=Path(manager._plugins_dir),download_bundle=lambda *_:bundle)
+    try:
+        await installer.install(parse_plugin_sync(sync_payload),manager=manager,websocket=bridge,config_getter=lambda:cfg)
+        proxy=manager.get_plugin(OWNER);assert proxy and proxy.worker_pid
+        port=proxy._runtime
+        # Only isolation wrapper is fixture-specific, real subprocess creation/pipe monitor remains actual runtime.
+        monkeypatch.setattr(port,"_platform_name","linux")
+        monkeypatch.setattr(port,"_restricted_argv",lambda argv,*_args:tuple(argv))
+        monkeypatch.setattr(port,"_cleanup_workload_user",lambda *_:None)
+        monkeypatch.setattr(port._system_users,"release_workload_quota",lambda *_:None)
+        monkeypatch.setattr(port._system_users,"terminate_job_processes",lambda *_args,**_kwargs:None)
+        payload={"job_id":JOB,"attempt_id":A,"attempt_generation":2,"request_id":A}
+        ok,proof,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:prepare",payload,timeout_seconds=10)
+        assert ok and proof["ok"] and not error
+        public=panel.host_public_key(NODE,ACTION,JOB,A,secret=SECRET)
+        launch={**payload,"request_id":A+"-launch","reliable_output":True,"output_envelope_key":public}
+        ok,proof,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:launch",launch,timeout_seconds=10)
+        assert ok and type(proof["pid"]) is int and not error
+        await asyncio.wait_for(first.wait(),3)
+        await asyncio.wait_for(terminal.wait(),10)
+        for _ in range(80):
+            result=await port.probe_process(JOB,proof["pid"])
+            if result["status"]!="running":break
+            await asyncio.sleep(.05)
+        assert result["status"]=="completed" and result["logs_incomplete"] is False
+        assert result["output_final_seq"]==result["output_ack_seq"]==len(frames)-1
+        assert b"".join(base64.b64decode(x["bytes_b64"]) for x in frames if x["stream"]=="stdout")==b"\x1b[31mfirst\rlast\x1b[0m\n"
+        assert b"".join(base64.b64decode(x["bytes_b64"]) for x in frames if x["stream"]=="stderr")==b"err\n"
+        from node_agent.plugins import artifact_chunk_envelope as artifact_envelope
+        from node_agent.rpc.handlers.plugins import invoke_plugin
+        from node_agent.gen.tenon_proto.tenon.node.v1 import plugin_pb2
+        async def wire_invoke(action, payload):
+            request=plugin_pb2.PluginInvokeRequest(plugin_id=OWNER,action=action,request_id=payload["request_id"],
+                payload_json=json.dumps(payload,separators=(",",":")).encode(),timeout_seconds=10)
+            class Stream:
+                async def recv_message(self):
+                    return plugin_pb2.PluginInvokeRequest.FromString(request.SerializeToString())
+                async def send_message(self,resp):
+                    self.response=plugin_pb2.PluginInvokeResponse.FromString(resp.SerializeToString())
+            stream=Stream()
+            await invoke_plugin(stream)
+            resp=stream.response
+            assert resp.plugin_id==OWNER and resp.action==action and resp.request_id==payload["request_id"]
+            return resp.ok,json.loads(resp.result_json) if resp.result_json else None,resp.error
+        identity={"job_id":JOB,"attempt_id":A,"attempt_generation":2,
+                  "artifact_attempt_id":"44444444-4444-4444-8444-444444444444","transfer_id":"d"*32}
+        paths=["native/weights/best.pt","native/weights/last.pt","native/results.csv"]
+        files=[{"index":index,"path":path,"max_size_bytes":6*1024*1024} for index,path in enumerate(paths)]
+        manifest_req={**identity,"request_id":"artifact-manifest","directory":"workspace/outputs","files":files}
+        ok,man,error=await wire_invoke(f"plugin:{OWNER}:collect_manifest",manifest_req)
+        assert ok and not error
+        assert [(r["index"],r["status"]) for r in man["files"]]==[(0,"ready"),(1,"ready"),(2,"ready")]
+        assert [x["size_bytes"] for x in man["files"]]==[5431635,5431635,363]
+        contents=[];count=0
+        for row,path in zip(man["files"],paths):
+            chunk_action=f"plugin:{OWNER}:collect_chunk"
+            content=bytearray()
+            for offset in range(0,row["size_bytes"],524288):
+                length=min(524288,row["size_bytes"]-offset)
+                chunk_request={**identity,"request_id":f"artifact-{row['index']}-{offset}","index":row["index"],"offset":offset,"length":length}
+                chunk_request["artifact_envelope_key"]=artifact_envelope.host_public_key(NODE,chunk_action,chunk_request,secret=SECRET)
+                if row["index"]==0 and offset==1048576:
+                    bad={**chunk_request,"attempt_generation":3}
+                    ok,bad_result,bad_error=await wire_invoke(chunk_action,bad)
+                    assert not ok and bad_result is None and bad_error=="guarded artifact requires exact stopped current workload"
+                    ok,replayed,error=await wire_invoke(f"plugin:{OWNER}:collect_manifest",{**manifest_req,"request_id":"manifest-resume"})
+                    assert ok and not error and replayed==man
+                ok,sealed,error=await wire_invoke(chunk_action,chunk_request)
+                assert ok and not error and "body_b64" not in sealed
+                raw=base64.b64decode(artifact_envelope.open_chunk(NODE,chunk_action,chunk_request,sealed,secrets=[SECRET])["body_b64"])
+                assert len(raw)==length
+                content.extend(raw);count+=1
+            original=(port._root/"workload"/JOB/"workspace"/"outputs"/path).read_bytes()
+            assert bytes(content)==original and hashlib.sha256(content).hexdigest()==row["sha256"]
+            print("SIGNED NODE ROUNDTRIP",row["index"],len(content),row["sha256"])
+        assert count==23
+        ok,clean,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:cleanup",
+            {**payload,"request_id":A+"-cleanup"},timeout_seconds=10)
+        assert ok and not error and clean["cleaned"] and clean["output_capture_closed"] is True
+        assert clean["output_ack_seq"]==clean["output_final_seq"]==len(frames)-1
+        # New prepared attempt never launches: signed cleanup returns only a
+        # positive durable host no-capture proof, not a guessed final sequence.
+        job2="33333333-3333-3333-3333-333333333333"
+        before_launch={"job_id":job2,"attempt_id":B,"attempt_generation":2,"request_id":B}
+        ok,_,_=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:prepare",before_launch,timeout_seconds=10)
+        assert ok
+        ok,clean,_=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:cleanup",before_launch,timeout_seconds=10)
+        assert ok and clean["output_no_capture"] is True and clean["output_final_seq"]==clean["output_ack_seq"]==-1
+        # Unknown historical mode cannot produce no-capture merely from absent journal.
+        job3="44444444-4444-4444-4444-444444444444"
+        C="dispatch-"+"c"*64
+        port._attempt_fence.bind(job3,C,3,action="prepare",active=False)
+        port.ensure_directory("workload",job3,"workspace")
+        await port.cleanup_workload(job3,())
+        assert port.record_workload_attempt_cleanup(job3,C,3)=={}
+    finally:
+        if manager.get_plugin(OWNER):
+            before = set(asyncio.all_tasks())
+            manager.unload_plugin(OWNER)
+            closing = set(asyncio.all_tasks()) - before
+            if closing:
+                await asyncio.gather(*closing)
+        NodePluginManager.reset()
+

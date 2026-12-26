@@ -190,18 +190,19 @@ class ReplayCursor:
         if not self.verified:
             raise DockerFollowIntegrityError("Docker retained history shorter than durable capture")
 
-async def _inspect(api: Any, binding: DockerLogBinding, rotation_guard=None) -> bool:
+async def _inspect(api: Any, binding: DockerLogBinding, rotation_guard=None) -> tuple[bool, bool]:
     try:
         attrs = await asyncio.to_thread(api.inspect_container, binding.container_id)
     except Exception as exc:
         raise DockerFollowTransportError("Docker execution inspect failed") from exc
     running = validate_inspect(attrs, binding)
+    proven = False
     if rotation_guard is not None:
         try:
-            await asyncio.to_thread(rotation_guard, api, attrs, binding)
+            proven = await asyncio.to_thread(rotation_guard, api, attrs, binding) is True
         except (OSError, ValueError) as exc:
-            raise DockerFollowIntegrityError("Docker log completeness metadata not verified") from exc
-    return running
+            raise DockerFollowIntegrityError("Docker log completeness metadata unsafe") from exc
+    return running, proven
 
 async def _consume(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
                    follow: bool, chain_seed: str, chain_step: Callable, source_factory: Callable) -> None:
@@ -233,7 +234,7 @@ async def _consume(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
 async def follow_training_logs(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
         chain_seed: str, chain_step: Callable[[str, str, int, bytes], str],
         on_capture_closed: Callable[[], Any], source_factory: Callable = EngineLogsStream,
-        retry_limit: int = 6, rotation_guard=None) -> None:
+        retry_limit: int = 6, rotation_guard=None) -> bool:
     """Continuous follow; reconnect only on break; finite terminal reconciliation.
 
     Durable global-chain verification prevents silently dropping or replaying
@@ -243,23 +244,33 @@ async def follow_training_logs(api: Any, binding: DockerLogBinding, spool: Captu
     if type(retry_limit) is not int or not 1 <= retry_limit <= 12:
         raise ValueError("invalid reconnect limit")
     failures = 0
+    incomplete = False
     while True:
         try:
-            running = await _inspect(api, binding, rotation_guard)
+            running, proven = await _inspect(api, binding, rotation_guard)
+            incomplete = incomplete or not proven
             if running:
                 previous_seq = spool.capture_checkpoint()[0]
                 await _consume(api, binding, spool, follow=True, chain_seed=chain_seed,
                                chain_step=chain_step, source_factory=source_factory)
-                if await _inspect(api, binding, rotation_guard):
+                still_running, end_proven = await _inspect(api, binding, rotation_guard)
+                incomplete = incomplete or not end_proven
+                if still_running:
                     if spool.capture_checkpoint()[0] > previous_seq:
                         failures = 0
                     raise DockerFollowTransportError("live follow ended before terminal")
+                # Clean bound Engine EOF needs no redundant full replay.
+                # Rotation or unreadable metadata never proves complete history.
+                await on_capture_closed()
+                return incomplete
             await _consume(api, binding, spool, follow=False, chain_seed=chain_seed,
                            chain_step=chain_step, source_factory=source_factory)
-            if await _inspect(api, binding, rotation_guard):
+            still_running, end_proven = await _inspect(api, binding, rotation_guard)
+            incomplete = incomplete or not end_proven
+            if still_running:
                 raise DockerFollowIntegrityError("container changed during terminal replay")
             await on_capture_closed()
-            return
+            return incomplete
         except DockerFollowTransportError:
             failures += 1
             if failures > retry_limit:
@@ -433,7 +444,7 @@ class DockerLogFollowManager:
                 async def closed():
                     return None
                 try:
-                    await follow_training_logs(
+                    incomplete = await follow_training_logs(
                         self.api, binding, spool, chain_seed=self.chain_seed,
                         chain_step=self.chain_step, on_capture_closed=closed,
                         source_factory=self.source_factory, rotation_guard=self.rotation_guard)
@@ -444,7 +455,7 @@ class DockerLogFollowManager:
                     await spool.finish_capture(incomplete=True)
                     raise
                 else:
-                    return await spool.finish_capture(incomplete=False)
+                    return await spool.finish_capture(incomplete=incomplete)
             task = asyncio.create_task(capture())
             task.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
             self._entries[key] = (binding, spool, task)

@@ -111,20 +111,41 @@ def _active_workload_ids(ctx: RpcNodeContext, storage_actions: StorageActions) -
                 if res:
                     found.append(res)
     try:
-        from node_agent.services.system_storage.data_root import _iter_scope_dirs
+        from node_agent.services.system_storage.data_root import (
+            _MANAGED_WORKLOAD_OWNER, _iter_scope_dirs, _workload_attempt_barrier,
+        )
         import time
 
+        managed_root = root / _MANAGED_WORKLOAD_OWNER
+        managed_scope = managed_root / "workload"
+        try:
+            if managed_root.is_symlink() or managed_scope.is_symlink():
+                raise OSError("managed workload scope is a link")
+            if managed_scope.exists():
+                if not managed_scope.is_dir():
+                    raise OSError("managed workload scope is not a directory")
+                # Do not allow the generic inventory iterator to silently skip
+                # an unreadable managed workload scope.
+                tuple(managed_scope.iterdir())
+        except OSError:
+            raise StorageError("STORAGE_ACTIVITY_UNAVAILABLE", "节点活动负载清单不可用，已取消存储操作，请稍后重试") from None
         cutoff = time.time() - 300
         for scope in ("workload", "cache", "retained"):
             for scope_dir in _iter_scope_dirs(root, scope):
                 try:
                     for child in scope_dir.iterdir():
                         try:
-                            if child.is_dir() and child.stat().st_mtime >= cutoff:
+                            if child.is_symlink() or not child.is_dir():
+                                continue
+                            if (scope == "workload" and _workload_attempt_barrier(root, child)) or child.stat().st_mtime >= cutoff:
                                 found.append(child.name)
                         except OSError:
+                            if scope == "workload" and scope_dir.parent.name == _MANAGED_WORKLOAD_OWNER:
+                                raise StorageError("STORAGE_ACTIVITY_UNAVAILABLE", "节点活动负载清单不可用，已取消存储操作，请稍后重试") from None
                             continue
                 except OSError:
+                    if scope == "workload" and scope_dir.parent.name == _MANAGED_WORKLOAD_OWNER:
+                        raise StorageError("STORAGE_ACTIVITY_UNAVAILABLE", "节点活动负载清单不可用，已取消存储操作，请稍后重试") from None
                     continue
     except ImportError:
         pass

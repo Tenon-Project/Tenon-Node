@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from tests.unit.test_system_users_service import isolated_db
 
-from node_agent.plugins.runtime_port import NodePluginRuntimePort, _TrackedProcess
+from node_agent.plugins.runtime_port import NodePluginRuntimePort, _TrackedProcess, _WorkloadCPUSample
 from node_agent.plugins.runtime_capabilities import (
     get_runtime_capability_catalog,
     validate_runtime_capabilities,
@@ -359,55 +359,36 @@ def test_probe_preserves_terminal_exit_code_after_monitor_finishes(runtime_port)
     }
 
 
-def test_probe_reports_process_resource_fields(runtime_port, monkeypatch) -> None:
-    """运行中的 owner 进程 probe 必须返回 CPU 与内存资源字段。"""
+def test_probe_reports_workload_cgroup_resource_fields(runtime_port, monkeypatch) -> None:
+    """Only an attributed workload cgroup can supply aggregate usage."""
     port, _websocket = runtime_port
-
-    class _FakeTimes:
-        user = 1.5
-        system = 0.5
-
-    class _FakeMemory:
-        rss = 268_435_456
-
-    class _FakeProcess:
-        def __init__(self, pid: int) -> None:
-            self._pid = pid
-
-        def oneshot(self):
-            import contextlib
-
-            return contextlib.nullcontext()
-
-        def cpu_times(self):
-            return _FakeTimes()
-
-        def memory_info(self):
-            return _FakeMemory()
-
-    fake_psutil = types.SimpleNamespace(Process=_FakeProcess)
-    monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
-    monkeypatch.setattr(port, "_process_memory_limit", staticmethod(lambda: 1_073_741_824))
-
+    unit = "sm-workload-" + "a" * 24 + "-" + "b" * 12 + ".service"
+    snapshot = {"identity": (1, 2, unit), "cpu_seconds": 2.0,
+                "memory_used_bytes": 268_435_456, "memory_limit_bytes": 1_073_741_824,
+                "disk_read_bytes": 33, "disk_write_bytes": 44, "network_rx_bytes": None, "network_tx_bytes": None}
+    monkeypatch.setattr("node_agent.plugins.runtime_port.read_workload_cgroup_resources", lambda pid, name: dict(snapshot) if name == unit else None)
     port._processes[int(_ExitedProcess.pid)] = _TrackedProcess(
-        workload_id="job-resource",
+        workload_id="job-resource", systemd_unit=unit,
         process=types.SimpleNamespace(pid=_ExitedProcess.pid, returncode=None),
-        monitor_task=types.SimpleNamespace(cancel=lambda: None),
+        monitor_task=types.SimpleNamespace(cancel=lambda: None, done=lambda: False),
     )
-
-    # 第一次采样只建立基准，CPU 使用率未知。
     first = asyncio.run(port.probe_process("job-resource", _ExitedProcess.pid))
     assert first["cpu_usage_pct"] is None
+    assert first["resource_scope"] == "cgroup"
     assert first["memory_used_bytes"] == 268_435_456
     assert first["memory_limit_bytes"] == 1_073_741_824
-
-    # 人为推进基准 2 秒并增加 1 秒 CPU 时间，期望 50%。
-    cpu_base, _ts = port._process_cpu_samples[int(_ExitedProcess.pid)]
-    port._process_cpu_samples[int(_ExitedProcess.pid)] = (cpu_base - 1.0, time.monotonic() - 2.0)
-
+    assert first["disk_write_bytes"] == 44 and first["network_rx_bytes"] is None
+    first_sample = port._process_cpu_samples[int(_ExitedProcess.pid)]
+    baseline_at = time.monotonic() - 2.0
+    cpu_base = first_sample.cpu_seconds - 1.0
+    port._process_cpu_samples[int(_ExitedProcess.pid)] = _WorkloadCPUSample(
+        first_sample.identity, cpu_base, baseline_at, cpu_base, baseline_at,
+    )
     second = asyncio.run(port.probe_process("job-resource", _ExitedProcess.pid))
     assert second["cpu_usage_pct"] == pytest.approx(50.0, rel=0.2)
-    assert second["memory_used_bytes"] == 268_435_456
+    # PID reuse with a different unit inode never creates a false CPU delta.
+    snapshot["identity"] = (1, 3, unit)
+    assert asyncio.run(port.probe_process("job-resource", _ExitedProcess.pid))["cpu_usage_pct"] is None
 
 
 def test_probe_untracked_missing_process_reports_lost(runtime_port, monkeypatch) -> None:
@@ -602,7 +583,7 @@ def test_cleanup_drops_cpu_sample_baseline(runtime_port) -> None:
     """清理工作负载时必须丢弃 CPU 差分基准，防止 PID 复用污染。"""
     port, _websocket = runtime_port
     pid = 424242
-    port._process_cpu_samples[pid] = (1.0, time.monotonic())
+    port._process_cpu_samples[pid] = _WorkloadCPUSample((1, 2, "unit"), 1.0, time.monotonic(), 1.0, time.monotonic())
 
     class _FakeProcess:
         pid = 424242
@@ -2077,3 +2058,56 @@ def test_windows_worker_policy_forces_os_sandbox(monkeypatch: pytest.MonkeyPatch
 
     assert policy.require_os_sandbox is True
     assert policy.child_payload()["require_os_sandbox"] is True
+
+def test_duplicate_cpu_probe_preserves_recent_measured_interval_and_fences_resets(runtime_port, monkeypatch):
+    port, _websocket = runtime_port
+    unit = "sm-workload-" + "a"*24 + "-" + "b"*12 + ".service"
+    snapshot = {"identity": (1, 2, unit), "cpu_seconds": 2.0,
+                "memory_used_bytes": 32, "memory_limit_bytes": 256,
+                "disk_read_bytes": 0, "disk_write_bytes": 0,
+                "network_rx_bytes": None, "network_tx_bytes": None}
+    clock = [100.0]
+    with monkeypatch.context() as m:
+        m.setattr("node_agent.plugins.runtime_port.read_workload_cgroup_resources", lambda pid, name: dict(snapshot) if name == unit else None)
+        m.setattr("node_agent.plugins.runtime_port.time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+        get = lambda pid=41: port._sample_process_resources(pid, unit)["cpu_usage_pct"]
+        assert get() is None
+        clock[0] = 100.5
+        snapshot["cpu_seconds"] = 2.6
+        assert get() is None
+        clock[0] = 102.0
+        snapshot["cpu_seconds"] = 4.5
+        assert get() == pytest.approx(125.0)
+        previous = port._process_cpu_samples[41]
+        assert previous.observed_at == 102.0 and previous.window_started_at == 100.0
+        clock[0] = 102.1
+        snapshot["cpu_seconds"] = 4.62
+        assert get() == pytest.approx(125.0)
+        duplicate = port._process_cpu_samples[41]
+        assert duplicate.observed_at == previous.observed_at and duplicate.window_started_at == previous.window_started_at
+        assert duplicate.last_seen_cpu_seconds == 4.62
+        assert get(42) is None
+        clock[0] = 102.2
+        snapshot["cpu_seconds"] = 4.61
+        assert get() is None  # counter rollback even relative to subsecond duplicate
+        clock[0] = 104.0
+        snapshot["cpu_seconds"] = 8.21
+        assert get() == pytest.approx(200.0)
+        clock[0] = 105.0
+        snapshot["cpu_seconds"] = 9.21
+        assert get() == pytest.approx(100.0)  # new real measurement, not stale 200%
+        clock[0] = 170.0
+        snapshot["cpu_seconds"] = 40.0
+        assert get() is None  # no rate from an expired baseline
+        snapshot["identity"] = (1, 3, unit)
+        clock[0] = 171.0
+        assert get() is None
+        snapshot["cpu_seconds"] = None
+        assert get() is None and 41 not in port._process_cpu_samples
+        snapshot["cpu_seconds"] = 41.0
+        assert get() is None
+        clock[0] = 172.5
+        snapshot["cpu_seconds"] = 42.5
+        assert get() == pytest.approx(100.0)
+        clock[0] = 172.4
+        assert get() is None  # clock regression cannot retain recent rate

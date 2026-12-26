@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -14,6 +15,9 @@ MAX_LINE_BYTES = 16 * 1024
 MAX_SEQUENCE = 69_999_999
 _READ_BYTES = 4096
 _FLUSH_SECONDS = 0.25
+# Bounded backoff (~15s total across 5 retries) before degrading to local-only
+# drain so transient WS blips never abort an ongoing pip/uv installation.
+_SEND_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 7.5)
 _REDACTED = "[REDACTED]"
 _LONG_LINE = "[output line exceeded 16384 bytes; truncated]"
 _URL = re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]{1,20}://|https?%3a%2f%2f|file:(?=[/\\]))[^\s<>\"']+")
@@ -198,6 +202,7 @@ async def stream_installer(process, *, installer: str, action: str, context: Map
     queue: asyncio.Queue[tuple[str, bytes | None]] = asyncio.Queue(maxsize=32)
     tail = bytearray()
     sequence = 0
+    output_truncated = False
     async def reader_task(stream: str, reader) -> None:
         redactor = BoundedLines(LineRedactor(secret_values=secret_values, wheel_names=wheel_names, private_paths=private_paths))
         async def publish(line: str):
@@ -212,26 +217,45 @@ async def stream_installer(process, *, installer: str, action: str, context: Map
         await queue.put((stream, None))
 
     async def emit(stream: str, data: bytes):
-        nonlocal sequence
+        nonlocal sequence, output_truncated
+        if stream == "stderr":
+            tail.extend(data)
+            del tail[:-4096]
+        if output_truncated:
+            return
         if sequence > MAX_SEQUENCE:
-            raise RuntimeError("installer output exceeded bounded sequence range")
+            output_truncated = True
+            logging.getLogger(__name__).warning(
+                "installer output exceeded bounded sequence range; degrading to local drain installer=%s",
+                installer,
+            )
+            return
         payload = dict(context)
         payload.update(installer=installer, stream=stream, seq=sequence,
                        bytes_b64=base64.b64encode(data).decode("ascii"))
         # Retry the identical event/seq on transport failure, so persistence is
-        # idempotent. Never continue silently after delivery exhaustion.
-        for attempt in range(3):
+        # idempotent. When retries are exhausted, degrade non-fatally and keep
+        # draining pipes so pip/uv installation is never aborted by a WS blip.
+        max_attempts = len(_SEND_RETRY_DELAYS) + 1
+        for attempt in range(max_attempts):
             try:
                 await asyncio.wait_for(send({"action": action, "data": payload}), timeout=10)
-                break
-            except Exception:
-                if attempt == 2:
-                    raise RuntimeError("installer output delivery failed") from None
-                await asyncio.sleep(0.2 * (attempt + 1))
-        sequence += 1
-        if stream == "stderr":
-            tail.extend(data)
-            del tail[:-4096]
+                sequence += 1
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt >= len(_SEND_RETRY_DELAYS):
+                    output_truncated = True
+                    logging.getLogger(__name__).warning(
+                        "installer output delivery failed after %d attempts (%s); "
+                        "continuing %s process with output_truncated=True",
+                        max_attempts,
+                        type(exc).__name__,
+                        installer,
+                    )
+                    return
+                await asyncio.sleep(_SEND_RETRY_DELAYS[attempt])
 
     async def sender() -> None:
         finished = 0
@@ -311,4 +335,5 @@ async def stream_installer(process, *, installer: str, action: str, context: Map
     finally:
         await cancel_tasks()
     return {"pid": process.pid, "exit_code": process.returncode, "timed_out": timed_out,
-            "stderr_tail": tail.decode("utf-8", errors="replace")}
+            "stderr_tail": tail.decode("utf-8", errors="replace"),
+            "output_truncated": output_truncated}

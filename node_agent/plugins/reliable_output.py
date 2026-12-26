@@ -144,6 +144,8 @@ def _private_database(root: Path, filename: str) -> sqlite3.Connection:
     finally:
         os.close(fd)
     con = sqlite3.connect(path, isolation_level=None, timeout=3.0, check_same_thread=False)
+    # Retain rollback-journal/full-fsync crash durability. Capture batching
+    # reduces commits without introducing an unbounded WAL sidecar.
     con.execute('PRAGMA journal_mode=DELETE')
     con.execute('PRAGMA synchronous=FULL')
     con.execute('PRAGMA secure_delete=ON')
@@ -319,7 +321,60 @@ class DurableOutputSpool:
                 raise SpoolFull('physical database page cap reached') from exc
             raise
 
-    def replay(self, *, frame_limit=32, byte_limit=1024*1024) -> tuple[Frame,...]:
+    def append_many(self, items: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...]) -> list[int]:
+        """Coalesce adjacent same-stream small writes and persist them in one transaction."""
+        if not items:
+            return []
+        if len(items) > 128:
+            raise ProtocolError('captured frame batch exceeds bounded maximum')
+        merged: list[tuple[str, bytes]] = []
+        input_bytes = 0
+        for stream, data in items:
+            if stream not in STREAMS or type(data) is not bytes or not 0 < len(data) <= MAX_FRAME_BYTES:
+                raise ProtocolError('invalid captured frame')
+            input_bytes += len(data)
+            if input_bytes > min(self.max_unacked, 128 * MAX_FRAME_BYTES):
+                raise SpoolFull('captured frame batch exceeds spool capacity')
+            if merged and merged[-1][0] == stream and len(merged[-1][1]) + len(data) <= MAX_FRAME_BYTES:
+                merged[-1] = (stream, merged[-1][1] + data)
+            else:
+                merged.append((stream, data))
+        def op():
+            seq, out, err, unacked, closed, ack, chain = self.db.execute(
+                'SELECT next_seq,stdout_offset,stderr_offset,unacked,closed,ack_seq,chain_digest FROM meta').fetchone()
+            if closed:
+                raise ProtocolError('output capture already closed')
+            total_bytes = sum(len(data) for _, data in merged)
+            if unacked + total_bytes > self.max_unacked or (seq - ack - 1) + len(merged) > self.max_frames:
+                raise SpoolFull('durable spool full; pause producer until ACK')
+            seqs: list[int] = []
+            for stream, data in merged:
+                offset = out if stream == 'stdout' else err
+                self.db.execute(
+                    'INSERT INTO frames(seq,stream,stream_offset,payload,raw_digest) VALUES(?,?,?,?,?)',
+                    (seq, stream, offset, self._encrypt(data, "frame", seq, stream, offset), digest(data)),
+                )
+                chain = chain_step(chain, stream, offset, data)
+                if stream == 'stdout':
+                    out += len(data)
+                else:
+                    err += len(data)
+                unacked += len(data)
+                seqs.append(seq)
+                seq += 1
+            self.db.execute(
+                'UPDATE meta SET next_seq=?,stdout_offset=?,stderr_offset=?,unacked=?,chain_digest=?',
+                (seq, out, err, unacked, chain),
+            )
+            return seqs
+        try:
+            return self._transaction(op)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                raise SpoolFull('physical database page cap reached') from exc
+            raise
+
+    def replay(self, *, frame_limit=8, byte_limit=1024*1024) -> tuple[Frame,...]:
         if not 1 <= frame_limit <= 128 or not MAX_FRAME_BYTES+self.overlap_bytes <= byte_limit <= 16*1024*1024:
             raise ProtocolError('invalid replay bounds')
         def op():
@@ -408,7 +463,12 @@ class DurableOutputSpool:
 _DEFAULT_MAX_UNACKED = 64*1024*1024
 _MAX_OWNER_SPOOLS = 16
 _RETRY_MIN_SECONDS = 0.5
+_ACK_RETRY_MIN_SECONDS = 2.0
 _RETRY_MAX_SECONDS = 5.0
+# Core 端 ReliableLogStore 严格要求全局序号连续 (seq == next_sequence)，
+# 且宿主机网关采用 Redis Stream 多 worker 并行消费。保持单帧在途可避免
+# 并发乱序触发 Conflict 丢帧与退避抖动；吞吐由 WAL + 小写聚合 + Core 去冗余读保障。
+_WINDOW_FRAMES = 1
 
 
 def _private_subdir(parent: Path, name: str) -> Path:
@@ -771,6 +831,36 @@ class ReliableProcessOutput:
                     self._notify()
                     return result
 
+    async def append_many(self, items: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...], *, capacity_wait_seconds: float=60) -> list[int]:
+        """Coalesce and persist a batch of frames in one durable transaction."""
+        if not items:
+            return []
+        if type(capacity_wait_seconds) not in (int, float) or not 0 < capacity_wait_seconds <= 600:
+            raise ProtocolError("invalid reliable output capacity wait")
+        until = asyncio.get_running_loop().time() + capacity_wait_seconds
+        while True:
+            self._check()
+            async with self._condition:
+                if self._stopped:
+                    raise ProtocolError('reliable output delivery stopped')
+                try:
+                    result = await self._write_io(self.spool.append_many, items)
+                except SpoolFull:
+                    generation = self._generation
+                    remaining = until - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise SpoolFull("reliable output capacity wait expired") from None
+                    try:
+                        await asyncio.wait_for(self._condition.wait_for(
+                            lambda: self._stopped or self._generation != generation), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        raise SpoolFull("reliable output capacity wait expired") from None
+                else:
+                    self._checkpoint = await self._io(self.spool.capture_checkpoint)
+                    self._status = await self._io(self.spool.status)
+                    self._notify()
+                    return result
+
     async def acknowledge(self, through_seq: int) -> int:
         self._check()
         async with self._condition:
@@ -787,42 +877,80 @@ class ReliableProcessOutput:
                 "raw_digest":frame.raw_digest,"overlap_digest":digest(frame.overlap)}
 
     async def _delivery_loop(self):
-        delay=_RETRY_MIN_SECONDS
-        previous=None
+        transport_delay=_RETRY_MIN_SECONDS
+        ack_delay=_ACK_RETRY_MIN_SECONDS
+        head_seq=None
+        highest_sent_seq=-1
+        retry_at=0.0
+        loop=asyncio.get_running_loop()
         while not self._stopped:
             async with self._condition:
-                frames=await self._io(self.spool.replay,frame_limit=1)
+                frames=await self._io(self.spool.replay,frame_limit=_WINDOW_FRAMES)
                 ready=await self._io(self.spool.terminal_ready)
                 if ready and not frames:
                     self._notify()
                     return
                 if not frames:
+                    head_seq=None
+                    retry_at=0.0
                     generation=self._generation
                     await self._condition.wait_for(lambda: self._stopped or self._generation!=generation)
                     continue
-            frame=frames[0]
-            if frame.sequence!=previous:
-                delay=_RETRY_MIN_SECONDS
-                previous=frame.sequence
-            try:
-                async with self._condition:
-                    await self._io(self.write_gate)
-                    # Mark the exact frame delegated to the transport before
-                    # sending; an authenticated receipt can arrive immediately.
-                    # This is NOT a delivery ACK and no bytes are pruned here.
-                    if self._status["ack_seq"] < frame.sequence:
-                        await self._write_io(self.spool.mark_transport_sent,frame)
-                await asyncio.wait_for(self.emit(self.action,self._payload(frame)),timeout=10)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logging.getLogger(__name__).warning("reliable process output send deferred: %s",type(exc).__name__)
-            until=asyncio.get_running_loop().time()+delay
+                first_seq=frames[0].sequence
+                now=loop.time()
+                if first_seq!=head_seq:
+                    head_seq=first_seq
+                    transport_delay=_RETRY_MIN_SECONDS
+                    ack_delay=_ACK_RETRY_MIN_SECONDS
+                    # 仅当新的窗口头尚未发送过时才置 retry_at=0.0；若已在途则刷新超时，
+                    # 防止窗口滑动时重复重传所有已在途帧。
+                    retry_at=0.0 if first_seq > highest_sent_seq else now + ack_delay
+                retransmit = retry_at > 0.0 and now >= retry_at
+                if retransmit:
+                    to_send=frames
+                else:
+                    to_send=tuple(frame for frame in frames if frame.sequence > highest_sent_seq)
+            send_failed=False
+            if to_send:
+                for frame in to_send:
+                    if self._stopped:
+                        break
+                    try:
+                        async with self._condition:
+                            await self._io(self.write_gate)
+                            # Mark the exact frame delegated to the transport before
+                            # sending; an authenticated receipt can arrive immediately.
+                            # This is NOT a delivery ACK and no bytes are pruned here.
+                            if self._status["ack_seq"] < frame.sequence:
+                                await self._write_io(self.spool.mark_transport_sent,frame)
+                        await asyncio.wait_for(self.emit(self.action,self._payload(frame)),timeout=10)
+                        if frame.sequence > highest_sent_seq:
+                            highest_sent_seq = frame.sequence
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("reliable process output send deferred: %s",type(exc).__name__)
+                        send_failed=True
+                        break
+                now=loop.time()
+                if send_failed:
+                    retry_at=now+transport_delay
+                    transport_delay=min(transport_delay*2,_RETRY_MAX_SECONDS)
+                    ack_delay=_ACK_RETRY_MIN_SECONDS
+                elif retransmit or retry_at == 0.0:
+                    # A locally accepted send is not a durable ACK. Allow the
+                    # normal receiver latency before retrying the same frame.
+                    retry_at=now+ack_delay
+                    ack_delay=min(ack_delay*2,_RETRY_MAX_SECONDS)
+                    transport_delay=_RETRY_MIN_SECONDS
             while not self._stopped:
                 async with self._condition:
-                    if (await self._io(self.spool.status))["ack_seq"]>=frame.sequence:
+                    status=await self._io(self.spool.status)
+                    if status["ack_seq"] >= head_seq:
                         break
-                    remain=until-asyncio.get_running_loop().time()
+                    if not send_failed and status["final_seq"] > highest_sent_seq and len(frames) < _WINDOW_FRAMES:
+                        break
+                    remain=retry_at-loop.time()
                     if remain<=0:
                         break
                     generation=self._generation
@@ -831,7 +959,6 @@ class ReliableProcessOutput:
                             lambda: self._stopped or self._generation!=generation),timeout=remain)
                     except asyncio.TimeoutError:
                         break
-            delay=min(delay*2,_RETRY_MAX_SECONDS)
 
     async def finish_capture(self, *, incomplete: bool=False, timeout_seconds: float=60) -> dict:
         self._check()
