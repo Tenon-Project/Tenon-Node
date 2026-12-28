@@ -54,20 +54,21 @@ def test_missing_root_does_not_hide_registered_workload(tmp_path):
         _active_workload_ids(ctx,actions)
 
 
-def test_durable_pending_and_unknown_managed_directories_block_relocation_after_restart(tmp_path):
+@pytest.mark.parametrize("owner", ["fixture-host-a", "fixture-host-b"])
+def test_durable_pending_and_unknown_managed_directories_block_relocation_after_restart(tmp_path, owner):
     from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
     from node_agent.plugins.workload_quiescence import write_receipt
 
     root = tmp_path / "runtime"
     root.mkdir()
-    pending = root / "training-runner-venv" / "workload" / "pending-old"
-    unknown = root / "training-runner-venv" / "workload" / "unknown-old"
+    pending = root / owner / "workload" / "pending-old"
+    unknown = root / owner / "workload" / "unknown-old"
     unrelated = root / "other" / "workload" / "old-unmanaged"
     for p in (pending, unknown, unrelated):
         p.mkdir(parents=True)
         past = time.time()-86400*10
         os.utime(p,(past,past))
-    f = WorkloadAttemptFence(root / ".host_state" / "training-runner-venv" / "workload_attempts")
+    f = WorkloadAttemptFence(root / ".host_state" / owner / "workload_attempts")
     handle="dispatch-"+"a"*64
     f.bind("pending-old",handle,1,action="prepare",active=False)
     write_receipt(f.root,{"version":1,"workload_id":"pending-old","exec_handle_id":handle,"attempt_id":handle,

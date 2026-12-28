@@ -28,3 +28,15 @@ def isolated_node_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     with tempfile.TemporaryDirectory() as directory:
         monkeypatch.setenv("TENON_NODE_ROOT", directory)
         yield Path(directory)
+
+
+@pytest.fixture(autouse=True)
+def isolated_host_identity_policy(monkeypatch):
+    """Use an explicit neutral empty operator policy in isolated node tests."""
+    import hashlib
+    import json
+    from node_agent.plugins import identity_policy
+    raw=json.dumps({"schema":1,"release_sha256":"a"*64,"docker_profiles":[],"protected_workload_owners":[]}).encode()
+    monkeypatch.setattr(identity_policy,"_policy",None)
+    identity_policy.install_reviewed_identity_policy(identity_policy.parse_identity_policy(raw,
+        expected_policy_sha256=hashlib.sha256(raw).hexdigest(),expected_release_sha256="a"*64))

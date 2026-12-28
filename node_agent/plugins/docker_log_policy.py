@@ -13,17 +13,15 @@ DEFAULT_LOG_MIB=32
 MAX_LOG_MIB=64
 MAX_LOG_FILES=2
 MAX_MANAGED_CONTAINERS=16
-OWNER="training-runner-docker"
-OWNER_LABEL="sm.training.plugin"
-EXEC_LABEL="sm.training.exec_handle_id"
-JOB_LABEL="sm.training.job_id"
-PROJECT_LABEL="sm.training.project_id"
+from node_agent.plugins.managed_docker_identity import profile_for_operation
+
 
 def formal_labels(labels):
-    return isinstance(labels,dict) and labels.get(OWNER_LABEL)==OWNER and bool(labels.get(EXEC_LABEL))
+    return profile_for_operation(labels) is not None
 
-def bounded_log_options(config):
-    mib=config.get("training_docker_log_max_size_mib",DEFAULT_LOG_MIB)
+
+def bounded_log_options(config, profile):
+    mib=config.get(profile.log_capacity_config_key,DEFAULT_LOG_MIB)
     if type(mib) is not int or not 1<=mib<=MAX_LOG_MIB:
         raise ValueError("invalid managed Docker log capacity")
     return {"max-size":f"{mib}m","max-file":str(MAX_LOG_FILES),"compress":"false"}

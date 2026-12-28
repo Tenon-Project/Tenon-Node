@@ -3600,6 +3600,8 @@ class NodePluginRuntimePort:
     def _require_docker_follow(self):
         self._require("runtime.docker.logs")
         self._require_capability("docker.logs.follow")
+        from node_agent.plugins.managed_docker_identity import profile_for_owner
+        profile_for_owner(self._plugin_id)
         if not self._safe_enabled("docker_manager", False):
             raise SecurityError("Docker log capture disabled by node administrator")
 
@@ -3608,6 +3610,7 @@ class NodePluginRuntimePort:
         async with self._docker_log_lock:
             if self._docker_log_follow is None:
                 from node_agent.plugins.docker_log_follow import DockerLogFollowManager
+                from node_agent.plugins.managed_docker_identity import profile_for_owner
                 from node_agent.services.docker import DockerService
                 config = self._config_getter() if self._config_getter else {}
                 server = config.get("server") if isinstance(config, dict) else None
@@ -3625,6 +3628,7 @@ class NodePluginRuntimePort:
                 self._docker_log_follow = DockerLogFollowManager(
                     api, node_uuid=node_uuid, private_root=self._host_state_dir / "docker_log_follow",
                     make_spool=make_spool, chain_seed=CHAIN_SEED, chain_step=chain_step,
+                    profile=profile_for_owner(self._plugin_id),
                 )
             return self._docker_log_follow
 
@@ -3923,7 +3927,7 @@ class NodePluginRuntimePort:
                     await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id, owner_plugin_id=self._plugin_id)
             except SpoolFull:
                 # Authenticated ACK backpressure already expired. Never keep a
-                # formal training workload running with unprotected output.
+                # managed workload running with unprotected output.
                 capture_incomplete = True
                 capture_failed = True
                 logging.getLogger(__name__).warning(

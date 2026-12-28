@@ -12,7 +12,7 @@ from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
 from node_agent.plugins.workload_quiescence import write_receipt
 from node_agent.services.system_storage import data_root
 
-OWNER = "training-runner-venv"
+OWNER = "fixture-host-managed"
 A = "dispatch-" + "a" * 64
 B = "dispatch-" + "b" * 64
 
@@ -79,10 +79,11 @@ class WorkspaceRetentionTests(unittest.TestCase):
             f.mark_cleaned("job-a", B, 2)
             self.assertEqual(gc(root).reclaim().removed, 1)
 
-    def test_missing_corrupt_and_linked_managed_proofs_fail_closed(self):
+    def test_existing_host_fence_missing_corrupt_and_linked_proofs_fail_closed(self):
         with TemporaryDirectory() as root_text:
             root = Path(root_text).resolve()
             p = place(root)
+            fence(root, "another-host-managed-job")
             self.assertIn("workload_cleanup_proof_unavailable", gc(root).reclaim().errors)
             f = fence(root)
             key = f.root / hashlib.sha256(b"job-a").hexdigest()

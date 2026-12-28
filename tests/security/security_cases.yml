@@ -196,3 +196,24 @@ mappings:
       - node_agent/services/system_users/quota.py
     attack_types: [resource_exhaustion, validation, race_condition]
     matrix_refs: [node.workload_capacity, node.plugin_action_timeout]
+
+  - test_id: tests.test_terminal.test_terminal_create_session_proto_has_no_ssh_fields
+    surfaces: [node, grpc]
+    entrypoints: [node_agent/gen/tenon_proto/tenon/node/v1/terminal_pb2.py]
+    attack_types: [validation, spoofing]
+    matrix_refs: [node_terminal.local_pty_only_p0]
+  - test_id: tests.test_terminal.test_resolve_unix_shell_rejects_disallowed_shell
+    surfaces: [node, process]
+    entrypoints: [node_agent/services/terminal.py:_resolve_unix_shell_and_env]
+    attack_types: [validation, command_injection, privilege_escalation]
+    matrix_refs: [node_terminal.local_pty_only_p0]
+  - test_id: tests.test_terminal.test_open_session_enforces_terminal_default_user_over_request_os_user
+    surfaces: [node, grpc, process]
+    entrypoints: [node_agent/rpc/handlers/terminal.py:open_session]
+    attack_types: [privilege_escalation, spoofing]
+    matrix_refs: [node_terminal.local_pty_only_p0]
+  - test_id: tests.test_terminal.test_open_session_ignores_panel_actor_username_when_os_user_empty
+    surfaces: [node, grpc, process]
+    entrypoints: [node_agent/rpc/handlers/terminal.py:open_session]
+    attack_types: [privilege_escalation, spoofing]
+    matrix_refs: [node_terminal.local_pty_only_p0]

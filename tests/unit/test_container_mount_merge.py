@@ -13,6 +13,8 @@ def test_empty_volumes_do_not_clear_managed_workspace_mount(monkeypatch, tmp_pat
     for sub in ("checkpoints", "outputs"):
         (workspace / sub).mkdir(parents=True)
     monkeypatch.setattr(docker_module, "_managed_workspace_root", lambda: tmp_path / "managed_workloads")
+    # This fixture models a bare-metal node; container-aware path mapping has its own tests.
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: False))
 
     service = DockerService(ws=None, safe_config_getter=lambda: {})
     payload = {
@@ -41,6 +43,8 @@ def test_managed_mounts_merge_with_explicit_volume(monkeypatch, tmp_path: Path):
     workspace = tmp_path / "managed_workloads" / "job-2"
     workspace.mkdir(parents=True)
     monkeypatch.setattr(docker_module, "_managed_workspace_root", lambda: tmp_path / "managed_workloads")
+    # This fixture models a bare-metal node; container-aware path mapping has its own tests.
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: False))
 
     service = DockerService(ws=None, safe_config_getter=lambda: {})
     payload = {

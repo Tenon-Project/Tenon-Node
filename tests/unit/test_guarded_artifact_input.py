@@ -1,27 +1,41 @@
 import hashlib
 import os
+import sys
 from pathlib import Path
 import pytest
 from node_agent.plugins.guarded_artifact_input import stage_action,promote_inputs,close_attempt,active_workload_ids,staged_project
 from node_agent.plugins.guarded_artifact_input_envelope import CHUNK_BYTES,MAX_ARTIFACT_BYTES,GuardedInputError,request_id,seal_input,transfer_id
 
-O="training-runner-venv";D="training-runner-docker";N="00000000-0000-0000-0000-000000000001";J="00000000-0000-0000-0000-000000000002";P="00000000-0000-0000-0000-000000000003";A="00000000-0000-0000-0000-000000000004";H="dispatch-"+"a"*64
+O="fixture-input-a";D="fixture-input-b";N="00000000-0000-0000-0000-000000000001";J="00000000-0000-0000-0000-000000000002";P="00000000-0000-0000-0000-000000000003";A="00000000-0000-0000-0000-000000000004";H="dispatch-"+"a"*64
 def sha(b):return hashlib.sha256(b).hexdigest()
 def bind(raw,**kw):
     return {"node_uuid":N,"job_id":J,"project_id":P,"exec_handle_id":H,"attempt_generation":7,
             "artifact_id":A,"path":"model/checkpoint.bin","size_bytes":len(raw),"sha256":sha(raw),**kw}
-def call(root,phase,v,*,owner=O,node=N,meta=None,sealed=None,quota=None,authorize=None):
+def call(root,phase,v,*,owner=None,node=N,meta=None,sealed=None,quota=None,authorize=None):
+    if owner is None:owner=O
     payload={**v,"request_id":request_id(owner,v,phase,(meta or {}).get("offset"))}
     if meta is not None:payload.update(meta);payload["sealed_chunk"]=sealed
     return stage_action(root,owner,node,"stage_input_"+phase,payload,quota_check=quota,authorize=authorize or (lambda s,p:None))
-def chunk(root,v,raw,offset,key,*,owner=O):
+def chunk(root,v,raw,offset,key,*,owner=None):
+    if owner is None:owner=O
     b=raw[offset:offset+CHUNK_BYTES];m={"offset":offset,"next_offset":offset+len(b),"chunk_sha256":sha(b)}
     enc=seal_input(owner,v,m,b,key)
     return call(root,"chunk",v,owner=owner,meta=m,sealed=enc)
 def receipt_ref(v):
     return {"path":v["path"],"size_bytes":v["size_bytes"],"sha256":v["sha256"],"guarded_artifact_id":v["artifact_id"],"transfer_protocol":"guarded_chunk_v1"}
-def promote(root,target,v,*,owner=O):
+def promote(root,target,v,*,owner=None):
+    if owner is None:owner=O
     return promote_inputs(root,owner,N,J,P,v["exec_handle_id"],v["attempt_generation"],target,[receipt_ref(v)])
+@pytest.fixture(autouse=True, params=[
+    ("fixture-input-a", "fixture-input-b"),
+    ("fixture-input-c", "fixture-input-d"),
+])
+def independent_owner_pair(request, monkeypatch):
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "O", request.param[0])
+    monkeypatch.setattr(module, "D", request.param[1])
+
+
 @pytest.fixture
 def host(tmp_path):
     h=tmp_path.resolve()/"host";h.mkdir(mode=0o700);return h

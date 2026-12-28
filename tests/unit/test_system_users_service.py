@@ -63,6 +63,10 @@ class RecordingBackend:
         """记录杀进程。"""
         self.calls.append(("kill", username))
 
+    def kill_owned_job_processes(self, username: str, *, owner_plugin_id: str, workload_id: str) -> None:
+        """记录 Linux 精确任务终止（不能退化为泛 UID 或用户杀进程）。"""
+        self.calls.append(("kill_owned_job", username, owner_plugin_id, workload_id))
+
     def account_exists(self, username: str) -> bool:
         """替身不管理真实账户。"""
         return False

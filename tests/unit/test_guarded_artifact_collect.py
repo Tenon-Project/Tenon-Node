@@ -20,7 +20,6 @@ JOB="22222222-2222-4222-8222-222222222222"
 TRACK="33333333-3333-4333-8333-333333333333"
 HANDLE="dispatch-"+"a"*64
 TRANSFER="b"*32
-OWNER="training-runner-venv"
 SECRET="isolated guarded artifact fixture secret 123456789"
 
 def identity():
@@ -174,12 +173,13 @@ def test_real_multiprocess_archive_budget_and_immutable_publication(tmp_path,cas
         queue.close()
 
 
-def test_envelope_exact_scope_and_maximum_frame(tmp_path):
+@pytest.mark.parametrize("owner", ["fixture-artifacts-a", "fixture-artifacts-b"])
+def test_envelope_exact_scope_and_maximum_frame(tmp_path,owner):
     raw = os.urandom(collect.MAX_CHUNK)
     request={**identity(),"request_id":"chunk-1","index":0,"offset":0,"length":len(raw)}
     result={**identity(),"protocol":"guarded_chunk_v1","index":0,"offset":0,"size_bytes":len(raw),
             "chunk_sha256":hashlib.sha256(raw).hexdigest(),"body_b64":base64.b64encode(raw).decode()}
-    action=f"plugin:{OWNER}:collect_chunk"
+    action=f"plugin:{owner}:collect_chunk"
     public=envelope.host_public_key(NODE,action,request,secret=SECRET)
     sealed=envelope.seal_chunk(NODE,action,request,result,public)
     assert "body_b64" not in sealed and result["body_b64"] not in json.dumps(sealed)
@@ -194,7 +194,8 @@ def test_envelope_exact_scope_and_maximum_frame(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_signed_bundle_host_collect_chunk_never_enters_worker(tmp_path,monkeypatch):
+@pytest.mark.parametrize("owner", ["fixture-artifacts-a", "fixture-artifacts-b"])
+async def test_signed_bundle_host_collect_chunk_never_enters_worker(tmp_path,monkeypatch,owner):
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from node_agent.plugins.bundle_installer import NodePluginBundleInstaller
     from node_agent.plugins.bundle_trust import canonical_bundle_signature_payload
@@ -223,7 +224,7 @@ async def test_signed_bundle_host_collect_chunk_never_enters_worker(tmp_path,mon
         "        raise ValueError('host-only')\n"
         "    async def collect_chunk(self,payload):\n"
         "        raise ValueError('host-only')\n")
-    manifest={"id":OWNER,"name":"Signed guarded artifact fixture","version":"1.0.0",
+    manifest={"id":owner,"name":"Signed guarded artifact fixture","version":"1.0.0",
         "permissions":["node.action","node.action.critical","runtime.workspace","runtime.artifact.upload"],
         "runtime_capabilities":["workspace","cache.managed","artifact.upload"],
         "node_actions":[{"name":name,"direction":"panel_to_node","handler":name,"critical":True,"channel":"command","protocol_version":1}
@@ -233,7 +234,7 @@ async def test_signed_bundle_host_collect_chunk_never_enters_worker(tmp_path,mon
         for name,raw in (("plugin.json",json.dumps(manifest).encode()),("handler.py",handler.encode())):
             meta=tarfile.TarInfo(name);meta.size=len(raw);meta.mode=0o644;archive.addfile(meta,io.BytesIO(raw))
     content=buf.getvalue();issued=int(time.time())
-    sync={"plugin_id":OWNER,"version":"1.0.0","bundle_url":"https://objects.invalid/guarded-fixture.tar.gz",
+    sync={"plugin_id":owner,"version":"1.0.0","bundle_url":"https://objects.invalid/guarded-fixture.tar.gz",
           "sha256":hashlib.sha256(content).hexdigest(),"size_bytes":len(content),"archive_format":"tar.gz",
           "sync_request_id":"b445ac48-69e3-4aa0-8f21-6f666ec0eb99","signature_schema":"tenon.node-plugin-bundle.v2",
           "signature_scheme":"ml-dsa-87","signing_key_id":"test-publisher","bundle_signature":base64.b64encode(bytes(4627)).decode(),
@@ -242,40 +243,40 @@ async def test_signed_bundle_host_collect_chunk_never_enters_worker(tmp_path,mon
     manager=NodePluginManager();manager._plugins_dir=str(tmp_path/"plugins")
     cfg={"server":{"node_uuid":NODE},"safe":{"load_plugins":True},"plugin_runtime":{
          "trusted_signing_keys":[f"test-publisher:{pubkey}"],"data_root":str(tmp_path/"data"),
-         "worker_require_os_sandbox":os.name!="nt","cache_profiles":{OWNER:{"path":str(tmp_path/"cache")}}}}
+         "worker_require_os_sandbox":os.name!="nt","cache_profiles":{owner:{"path":str(tmp_path/"cache")}}}}
     class Bridge:
         async def websocket_send_json(self,msg): pass
     installer=NodePluginBundleInstaller(plugins_root=Path(manager._plugins_dir),download_bundle=lambda *_:content)
     try:
         await installer.install(parse_plugin_sync(sync),manager=manager,websocket=Bridge(),config_getter=lambda:cfg)
-        proxy=manager.get_plugin(OWNER);assert proxy and proxy.worker_pid
+        proxy=manager.get_plugin(owner);assert proxy and proxy.worker_pid
         port=proxy._runtime
-        ok,probe,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:collect_manifest",
+        ok,probe,error=await _invoke_plugin_core(owner,f"plugin:{owner}:collect_manifest",
             {"request_id":"expansion-probe","expansion_probe":collect.EXPANSION_PROTOCOL},timeout_seconds=10)
         assert ok and not error and probe=={"expansion":collect.EXPANSION_PROTOCOL,"supported":True}
         with monkeypatch.context() as unavailable:
             unavailable.setattr(collect,"supports_expansion",lambda:False)
-            ok,probe,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:collect_manifest",
+            ok,probe,error=await _invoke_plugin_core(owner,f"plugin:{owner}:collect_manifest",
                 {"request_id":"platform-probe","expansion_probe":collect.EXPANSION_PROTOCOL},timeout_seconds=10)
             assert ok and not error and probe=={"expansion":collect.EXPANSION_PROTOCOL,"supported":False,"reason":"platform_unsupported"}
-        ok,proof,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:prepare",
+        ok,proof,error=await _invoke_plugin_core(owner,f"plugin:{owner}:prepare",
             {"job_id":JOB,"attempt_id":HANDLE,"attempt_generation":7,"request_id":"prepare-1"},timeout_seconds=10)
         assert ok and proof["ok"] and not error
         raw=b"actual-checkpoint-bytes"
         port._resolve("workload",JOB,"workspace/outputs/checkpoint.bin").write_bytes(raw)
-        ok,manifest,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:collect_manifest",
+        ok,manifest,error=await _invoke_plugin_core(owner,f"plugin:{owner}:collect_manifest",
             {**identity(),"request_id":"manifest-1","directory":"workspace/outputs",
              "files":[{"index":0,"path":"checkpoint.bin","max_size_bytes":1024}]},timeout_seconds=10)
         assert ok and manifest["files"][0]["size_bytes"]==len(raw) and not error
-        action=f"plugin:{OWNER}:collect_chunk"
+        action=f"plugin:{owner}:collect_chunk"
         request={**identity(),"request_id":"chunk-1","index":0,"offset":0,"length":len(raw)}
         request["artifact_envelope_key"]=envelope.host_public_key(NODE,action,request,secret=SECRET)
-        ok,sealed,error=await _invoke_plugin_core(OWNER,action,request,timeout_seconds=10)
+        ok,sealed,error=await _invoke_plugin_core(owner,action,request,timeout_seconds=10)
         assert ok and not error and "body_b64" not in sealed
         result=envelope.open_chunk(NODE,action,request,sealed,secrets=[SECRET])
         assert base64.b64decode(result["body_b64"])==raw
         tampered={**request,"attempt_generation":8}
         with pytest.raises(SecurityError,match="exact stopped current workload"):
-            await _invoke_plugin_core(OWNER,action,tampered,timeout_seconds=10)
+            await _invoke_plugin_core(owner,action,tampered,timeout_seconds=10)
     finally:
         manager.reset()

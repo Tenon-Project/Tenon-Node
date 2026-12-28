@@ -17,6 +17,7 @@ from utils.security import SecurityError
 def _service(monkeypatch: pytest.MonkeyPatch, root: Path) -> DockerService:
     """构造绑定临时托管根目录的 Docker 服务。"""
     monkeypatch.setattr(docker_service_module, "_managed_workspace_root", lambda: root)
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: False))
     return DockerService(ws=None)
 
 
@@ -214,9 +215,11 @@ async def test_declared_dataset_rejects_path_traversal_before_download(
     service._download_dataset_file.assert_not_awaited()
 
 
+@pytest.mark.parametrize("containerized", [False, True])
 def test_managed_mount_does_not_require_arbitrary_host_mount_permission(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    containerized: bool,
 ) -> None:
     """节点拥有的托管目录可挂载，但不得要求开启任意宿主路径能力。"""
     monkeypatch.setattr(
@@ -224,11 +227,15 @@ def test_managed_mount_does_not_require_arbitrary_host_mount_permission(
         "_managed_workspace_root",
         lambda: tmp_path,
     )
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: containerized))
+    monkeypatch.setattr(docker_service_module, "data_root", lambda: tmp_path)
+    mapped_root = tmp_path / "host-mapped"
     service = DockerService(
         ws=None,
         safe_config_getter=lambda: {
             "allow_docker_host_mounts": False,
             "docker_allowed_registries": "registry.example.invalid",
+            "host_data_root": str(mapped_root) if containerized else "",
         },
     )
     payload: dict[str, object] = {
@@ -250,6 +257,8 @@ def test_managed_mount_does_not_require_arbitrary_host_mount_permission(
 
     service._validate_container_mount_request(payload)
     kwargs = service._container_create_kwargs(payload)
+    base = mapped_root if containerized else tmp_path
+    assert str(base / "job-abc-001" / "checkpoints") in kwargs["volumes"]
     service._validate_container_safety(kwargs, has_managed_workspace=True)
 
 
@@ -309,6 +318,7 @@ def test_managed_mount_uses_host_data_root_when_configured(
     monkeypatch.setattr(docker_service_module, "data_root", lambda: container_root)
 
     host_root = tmp_path / "host-data"
+    monkeypatch.setattr(DockerService, "_containerized_node", staticmethod(lambda: True))
     service = _mapping_service(tmp_path, str(host_root))
 
     volumes = service._mounts_to_volumes(

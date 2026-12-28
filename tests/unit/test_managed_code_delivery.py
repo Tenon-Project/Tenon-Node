@@ -117,9 +117,11 @@ def test_download_sources_use_one_neutral_host_policy() -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="场景模拟 POSIX chown 降级；Windows 无 os.chown")
+@pytest.mark.parametrize("node_uid", [1000, 0])
 def test_managed_runtime_uses_node_uid_when_named_user_cannot_be_chowned(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    node_uid: int,
 ) -> None:
     """普通用户节点无法 chown 时，容器应降级为节点 UID 且输出目录保持私有可写。"""
     import node_agent.services.docker as docker_service_module
@@ -133,6 +135,9 @@ def test_managed_runtime_uses_node_uid_when_named_user_cannot_be_chowned(
         raise PermissionError('denied')
 
     monkeypatch.setattr(os, 'chown', deny_chown)
+    # Reproduce both intended POSIX privilege cases even in root-run CI.
+    monkeypatch.setattr(os, 'geteuid', lambda: node_uid)
+    monkeypatch.setattr(os, 'getegid', lambda: node_uid)
     payload: dict[str, object] = {
         'managed_workspace': {
             'workspace_id': workspace_id,
@@ -142,9 +147,14 @@ def test_managed_runtime_uses_node_uid_when_named_user_cannot_be_chowned(
     }
     service = DockerService(ws=None)
 
+    if node_uid == 0:
+        with pytest.raises(PermissionError, match="denied"):
+            service._prepare_managed_runtime(payload)
+        assert payload['user'] == 'nobody'
+        return
     service._prepare_managed_runtime(payload)
 
     checkpoint_dir = tmp_path / workspace_id / 'checkpoints'
-    assert payload['user'] == f'{os.geteuid()}:{os.getegid()}'
+    assert payload['user'] == f'{node_uid}:{node_uid}'
     assert checkpoint_dir.is_dir()
     assert stat.S_IMODE(checkpoint_dir.stat().st_mode) == 0o700

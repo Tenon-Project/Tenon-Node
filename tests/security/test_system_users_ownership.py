@@ -125,7 +125,8 @@ def test_existing_job_cannot_switch_platform_identity(owner_service) -> None:
 
 @pytest.mark.parametrize("job_first", [False, True])
 def test_cleanup_interruption_keeps_job_identity_until_reference_recovered(owner_service, monkeypatch, job_first) -> None:
-    service, _ = owner_service
+    service, backend = owner_service
+    monkeypatch.setattr("node_agent.services.system_users.backends.platform_family", lambda: "linux")
     if job_first:
         job = _job("owner-a", "interrupted-job")
     platform = _platform("owner-a", "panel-user-a", "smu-platform-current", "interrupted-job")
@@ -133,6 +134,8 @@ def test_cleanup_interruption_keeps_job_identity_until_reference_recovered(owner
         job = _job("owner-a", "interrupted-job")
     monkeypatch.setattr(service, "_account_has_processes", lambda record: False)
     service.cleanup_job_user("interrupted-job", owner_plugin_id="owner-a")
+    assert ("kill_owned_job", job.username, "owner-a", "interrupted-job") in backend.calls
+    assert ("kill", job.username) not in backend.calls
     assert R.get_by_username(job.username).status == "orphan"
     for record in (job, platform):
         record = R.get_by_username(record.username)
@@ -239,14 +242,14 @@ def test_gc_only_releases_proven_stale_job_references(
         assert R.get_by_username(platform.username) is None
 
 
-def test_gc_retains_exact_durable_pending_account_after_full_ack_and_restart(owner_service, monkeypatch, tmp_path):
+@pytest.mark.parametrize("owner", ["fixture-account-a", "fixture-account-b"])
+def test_gc_retains_exact_durable_pending_account_after_full_ack_and_restart(owner_service, monkeypatch, tmp_path, owner):
     from types import SimpleNamespace
     from node_agent.rpc.handlers.storage import build_context_storage_actions, _active_workload_ids
     from node_agent.plugins.workload_attempt_fence import WorkloadAttemptFence
     from node_agent.plugins.workload_quiescence import write_receipt
 
     service, backend = owner_service
-    owner = "training-runner-venv"
     pending = _job(owner, "pending-old")
     unrelated = _job(owner, "no-workspace")
     for record in (pending, unrelated):

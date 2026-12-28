@@ -10,11 +10,8 @@ from uuid import UUID
 
 MAX_PAYLOAD = 8192
 MAX_ENGINE_FRAME = 16 * 1024 * 1024
-OWNER = "training-runner-docker"
-JOB_LABEL = "sm.training.job_id"
-PROJECT_LABEL = "sm.training.project_id"
-OWNER_LABEL = "sm.training.plugin"
-EXEC_LABEL = "sm.training.exec_handle_id"
+from node_agent.plugins.managed_docker_identity import ManagedDockerIdentityProfile, profile_for_owner
+
 
 class DockerFollowError(RuntimeError):
     """Controlled safe error, never contains raw process output."""
@@ -52,17 +49,21 @@ class DockerLogBinding:
                 or self.started_at.startswith("0001-")):
             raise DockerFollowIntegrityError("started container identity required")
 
-def validate_inspect(attrs: Any, binding: DockerLogBinding) -> bool:
+def validate_inspect(attrs: Any, binding: DockerLogBinding, *, profile) -> bool:
     """Verify exact container identity and return whether still running."""
+    try:
+        if type(profile) is not ManagedDockerIdentityProfile or profile_for_owner(profile.owner) != profile:
+            raise ValueError("unknown profile")
+    except Exception as exc:
+        raise DockerFollowIntegrityError("untrusted Docker identity profile") from exc
     if not isinstance(attrs, dict) or attrs.get("Id") != binding.container_id:
         raise DockerFollowIntegrityError("container identity mismatch")
     config, host, state = attrs.get("Config"), attrs.get("HostConfig"), attrs.get("State")
     if any(not isinstance(x, dict) for x in (config, host, state)):
         raise DockerFollowIntegrityError("container metadata unavailable")
     labels = config.get("Labels")
-    if not isinstance(labels, dict) or any(labels.get(key) != expected for key, expected in (
-        (JOB_LABEL, binding.job_id), (PROJECT_LABEL, binding.project_id),
-        (OWNER_LABEL, OWNER), (EXEC_LABEL, binding.exec_handle_id))):
+    if not profile.matches_execution(labels, job_id=binding.job_id,
+                                     project_id=binding.project_id, exec_handle_id=binding.exec_handle_id):
         raise DockerFollowIntegrityError("container owner/job/dispatch labels mismatch")
     if config.get("Tty") is not False or host.get("AutoRemove") is not False:
         raise DockerFollowIntegrityError("non-TTY retained container required")
@@ -190,12 +191,12 @@ class ReplayCursor:
         if not self.verified:
             raise DockerFollowIntegrityError("Docker retained history shorter than durable capture")
 
-async def _inspect(api: Any, binding: DockerLogBinding, rotation_guard=None) -> tuple[bool, bool]:
+async def _inspect(api: Any, binding: DockerLogBinding, rotation_guard=None, *, profile) -> tuple[bool, bool]:
     try:
         attrs = await asyncio.to_thread(api.inspect_container, binding.container_id)
     except Exception as exc:
         raise DockerFollowTransportError("Docker execution inspect failed") from exc
-    running = validate_inspect(attrs, binding)
+    running = validate_inspect(attrs, binding, profile=profile)
     proven = False
     if rotation_guard is not None:
         try:
@@ -231,10 +232,10 @@ async def _consume(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
     else:
         await asyncio.to_thread(source.close)
 
-async def follow_training_logs(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
+async def follow_managed_logs(api: Any, binding: DockerLogBinding, spool: CaptureSpool, *,
         chain_seed: str, chain_step: Callable[[str, str, int, bytes], str],
         on_capture_closed: Callable[[], Any], source_factory: Callable = EngineLogsStream,
-        retry_limit: int = 6, rotation_guard=None) -> bool:
+        retry_limit: int = 6, rotation_guard=None, profile) -> bool:
     """Continuous follow; reconnect only on break; finite terminal reconciliation.
 
     Durable global-chain verification prevents silently dropping or replaying
@@ -247,13 +248,13 @@ async def follow_training_logs(api: Any, binding: DockerLogBinding, spool: Captu
     incomplete = False
     while True:
         try:
-            running, proven = await _inspect(api, binding, rotation_guard)
+            running, proven = await _inspect(api, binding, rotation_guard, profile=profile)
             incomplete = incomplete or not proven
             if running:
                 previous_seq = spool.capture_checkpoint()[0]
                 await _consume(api, binding, spool, follow=True, chain_seed=chain_seed,
                                chain_step=chain_step, source_factory=source_factory)
-                still_running, end_proven = await _inspect(api, binding, rotation_guard)
+                still_running, end_proven = await _inspect(api, binding, rotation_guard, profile=profile)
                 incomplete = incomplete or not end_proven
                 if still_running:
                     if spool.capture_checkpoint()[0] > previous_seq:
@@ -265,7 +266,7 @@ async def follow_training_logs(api: Any, binding: DockerLogBinding, spool: Captu
                 return incomplete
             await _consume(api, binding, spool, follow=False, chain_seed=chain_seed,
                            chain_step=chain_step, source_factory=source_factory)
-            still_running, end_proven = await _inspect(api, binding, rotation_guard)
+            still_running, end_proven = await _inspect(api, binding, rotation_guard, profile=profile)
             incomplete = incomplete or not end_proven
             if still_running:
                 raise DockerFollowIntegrityError("container changed during terminal replay")
@@ -286,10 +287,13 @@ class DockerLogFollowManager:
     """
     def __init__(self, api: Any, *, node_uuid: str, private_root: Any,
                  make_spool: Callable, chain_seed: str, chain_step: Callable,
-                 source_factory: Callable = EngineLogsStream, rotation_guard=None):
+                 source_factory: Callable = EngineLogsStream, rotation_guard=None, profile):
         from pathlib import Path
         from .docker_log_policy import verify_unrotated_metadata
         self.api = api
+        self.profile = profile_for_owner(profile.owner)
+        if self.profile != profile:
+            raise DockerFollowIntegrityError("untrusted Docker identity profile")
         self.node_uuid = _canonical_uuid(node_uuid)
         self.private_root = Path(private_root)
         self.make_spool = make_spool
@@ -434,7 +438,7 @@ class DockerLogFollowManager:
             state = attrs.get("State") if isinstance(attrs, dict) else None
             started_at = state.get("StartedAt") if isinstance(state, dict) else None
             binding = DockerLogBinding(workload_id, project_id, self.node_uuid, handle_id, container_id, started_at)
-            validate_inspect(attrs, binding)
+            validate_inspect(attrs, binding, profile=self.profile)
             directory = await asyncio.to_thread(self._remember, binding)
             released = await asyncio.to_thread(self._released_receipt, directory)
             if released is not None:
@@ -444,10 +448,10 @@ class DockerLogFollowManager:
                 async def closed():
                     return None
                 try:
-                    incomplete = await follow_training_logs(
+                    incomplete = await follow_managed_logs(
                         self.api, binding, spool, chain_seed=self.chain_seed,
                         chain_step=self.chain_step, on_capture_closed=closed,
-                        source_factory=self.source_factory, rotation_guard=self.rotation_guard)
+                        source_factory=self.source_factory, rotation_guard=self.rotation_guard, profile=self.profile)
                 except asyncio.CancelledError:
                     await spool.stop_delivery()
                     raise
@@ -487,7 +491,7 @@ class DockerLogFollowManager:
         if (binding.job_id,binding.exec_handle_id,binding.node_uuid)!=(job,handle,self.node_uuid):
             raise DockerFollowIntegrityError("Docker delivery recovery identity mismatch")
         spool=await self.make_spool(binding,directory,{"project_id":binding.project_id},
-                                    "plugin:training-runner-docker:output_frame")
+                                    self.profile.output_action)
         receipt=spool.status()
         if not receipt.get("capture_closed"):
             await spool.close_preserving_journal()

@@ -12,7 +12,8 @@ from node_agent.plugins.guarded_artifact_collect import prepare_manifest,read_ch
 from node_agent.services.docker import DockerService,_managed_workspace_root
 from utils.security import SecurityError
 
-OWNER="training-runner-docker"
+from node_agent.plugins.managed_docker_identity import profile_for_owner
+
 MAX_CHUNK=524288
 COMMON={"request_id","job_id","handle_id","project_id","container_id"}
 _ATOM=re.compile(r"dispatch-[0-9a-f]{64}\Z")
@@ -30,7 +31,8 @@ def _uuid(value):
 def _authorize(runtime,payload,extra):
     runtime._require("runtime.docker.artifacts")
     runtime._require_capability("docker.artifacts.collect")
-    if runtime._plugin_id!=OWNER or not runtime._safe_enabled("docker_manager",False):
+    profile_for_owner(runtime._plugin_id)
+    if not runtime._safe_enabled("docker_manager",False):
         raise SecurityError("Docker artifact collection unavailable")
     if type(payload) is not dict or set(payload)!=COMMON|set(extra):
         raise SecurityError("invalid signed Docker artifact action")
@@ -66,7 +68,7 @@ def _verified_outputs(runtime,job,project,handle,container):
     binding=_private_binding(runtime,job,project,handle,container)
     service=_service(runtime)
     attrs=service._api().inspect_container(container)
-    if validate_inspect(attrs,binding):
+    if validate_inspect(attrs,binding,profile=profile_for_owner(runtime._plugin_id)):
         raise SecurityError("Docker artifact collection requires the exact exited container")
     root=_managed_workspace_root()
     workspace=root/job
@@ -103,7 +105,8 @@ def collect_manifest(runtime_port,payload):
         runtime_port._require("runtime.docker.artifacts")
         runtime_port._require_capability("docker.artifacts.collect")
         from node_agent.plugins.guarded_artifact_collect import EXPANSION_PROTOCOL, supports_expansion
-        if (runtime_port._plugin_id == OWNER and runtime_port._safe_enabled("docker_manager", False)
+        profile_for_owner(runtime_port._plugin_id)
+        if (runtime_port._safe_enabled("docker_manager", False)
                 and type(payload["request_id"]) is str and 1 <= len(payload["request_id"]) <= 128
                 and payload["expansion_probe"] == EXPANSION_PROTOCOL):
             if not supports_expansion():
@@ -144,7 +147,7 @@ def collect_release(runtime_port,payload):
         # No container or user file is changed by this method, only exact
         # host-private read-plan metadata after actual resource deletion.
         from node_agent.plugins.guarded_artifact_input import close_bound_attempt
-        close_bound_attempt(runtime_port._host_state_dir,OWNER,runtime_port._output_node_uuid(),job,handle,generation)
+        close_bound_attempt(runtime_port._host_state_dir,profile_for_owner(runtime_port._plugin_id).owner,runtime_port._output_node_uuid(),job,handle,generation)
         release_attempt(runtime_port._host_state_dir,job,handle,1)
         return {"released":True,"job_id":job,"handle_id":handle}
     raise SecurityError("Docker artifact plan release requires exact container deletion")
@@ -162,7 +165,8 @@ def abort_guarded_inputs(runtime_port,payload):
     from node_agent.plugins.guarded_artifact_input import close_attempt
     runtime_port._require("runtime.artifact.guarded_input")
     runtime_port._require_capability("artifact.guarded_input.stage")
-    if runtime_port._plugin_id!=OWNER or not runtime_port._safe_enabled("docker_manager",False):
+    profile=profile_for_owner(runtime_port._plugin_id)
+    if not runtime_port._safe_enabled("docker_manager",False):
         raise SecurityError("guarded Docker input abort unavailable")
     if (type(payload) is not dict or set(payload)!={"request_id","node_uuid","job_id","project_id","exec_handle_id","attempt_generation"}
             or type(payload["request_id"]) is not str or not 1<=len(payload["request_id"])<=128
@@ -180,11 +184,10 @@ def abort_guarded_inputs(runtime_port,payload):
         # An unrelated container with the same name blocks the abort without
         # being changed; any other Engine exception also blocks the receipt.
         client=service._docker_client()
-        if client.containers.list(all=True,filters={"label":[
-                "sm.training.plugin="+OWNER,"sm.training.job_id="+job]}):
+        if client.containers.list(all=True,filters={"label":profile.label_filters(job_id=job)}):
             raise SecurityError("Docker workload still exists")
         try:
-            client.containers.get("sm-train-"+job)
+            client.containers.get(profile.container_name(job))
         except NotFound:
             pass
         else:
@@ -192,7 +195,7 @@ def abort_guarded_inputs(runtime_port,payload):
         workspace=_managed_workspace_root()/job
         if workspace.exists() or workspace.is_symlink():
             raise SecurityError("Docker workload workspace requires separate verified cleanup")
-        close_attempt(runtime_port._host_state_dir,OWNER,node,job,project,handle,payload["attempt_generation"])
+        close_attempt(runtime_port._host_state_dir,profile.owner,node,job,project,handle,payload["attempt_generation"])
     return {"closed":True,"job_id":job,"exec_handle_id":handle,"attempt_generation":payload["attempt_generation"]}
 
 
@@ -201,7 +204,8 @@ def launch_probe(runtime_port,payload):
     from datetime import datetime
     runtime_port._require("runtime.docker.logs")
     runtime_port._require_capability("docker.logs.follow")
-    if runtime_port._plugin_id!=OWNER or not runtime_port._safe_enabled("docker_manager",False):
+    profile=profile_for_owner(runtime_port._plugin_id)
+    if not runtime_port._safe_enabled("docker_manager",False):
         raise SecurityError("formal Docker launch probe unavailable")
     if (type(payload) is not dict or set(payload)!={"request_id","job_id","project_id","node_uuid","exec_handle_id","container_id","attempt_generation"}
             or type(payload["request_id"]) is not str or not 1<=len(payload["request_id"])<=128):
@@ -212,14 +216,13 @@ def launch_probe(runtime_port,payload):
             or type(expected) is not str or expected and not _HEX64.fullmatch(expected)
             or type(payload["attempt_generation"]) is not int or not 1<=payload["attempt_generation"]<=2**53-1):
         raise SecurityError("invalid formal Docker launch probe scope")
-    attrs=_service(runtime_port)._api().inspect_container("sm-train-"+job)
+    attrs=_service(runtime_port)._api().inspect_container(profile.container_name(job))
     container=attrs.get("Id")
     labels=(attrs.get("Config") or {}).get("Labels")
     if (type(container) is not str or not _HEX64.fullmatch(container)
-            or expected and expected!=container or attrs.get("Name")!="/sm-train-"+job
-            or type(labels) is not dict or any(labels.get(k)!=v for k,v in {
-                "sm.training.plugin":OWNER,"sm.training.job_id":job,"sm.training.project_id":project,
-                "sm.training.exec_handle_id":handle,"sm.training.attempt_generation":str(payload["attempt_generation"])}.items())):
+            or expected and expected!=container or attrs.get("Name")!="/"+profile.container_name(job)
+            or not profile.matches_execution(labels, job_id=job,project_id=project,
+                exec_handle_id=handle,generation=payload["attempt_generation"])):
         raise SecurityError("formal Docker launch probe identity differs")
     state=attrs.get("State")
     if not isinstance(state,dict):
@@ -230,7 +233,7 @@ def launch_probe(runtime_port,payload):
         # This is not a start/cancel fence; an in-flight start may still win.
         return {**base,"started":False,"state":"created"}
     binding=DockerLogBinding(job,project,node,handle,container,started)
-    validate_inspect(attrs,binding)
+    validate_inspect(attrs,binding,profile=profile)
     timestamp=int(datetime.fromisoformat(started.replace("Z","+00:00")).timestamp()*1000)
     if timestamp<=0:
         raise SecurityError("formal Docker start timestamp invalid")

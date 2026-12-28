@@ -16,9 +16,6 @@ NODE="11111111-1111-1111-1111-111111111111"
 JOB="22222222-2222-2222-2222-222222222222"
 A="dispatch-"+"a"*64
 B="dispatch-"+"b"*64
-OWNER="training-runner-venv"
-ACTION=f"plugin:{OWNER}:output_frame"
-ACK=f"plugin:{OWNER}:output_ack"
 SECRET="synthetic Node Panel encryption secret for isolated checks"
 
 def panel_module():
@@ -29,48 +26,51 @@ def panel_module():
     return module
 
 @pytest.mark.asyncio
-async def test_actual_process_encrypted_host_stream_control_fastlane_and_terminal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner", ["fixture-output-a", "fixture-output-b"])
+async def test_actual_process_encrypted_host_stream_control_fastlane_and_terminal(tmp_path, monkeypatch, owner):
+    output_action=f"plugin:{owner}:output_frame"
+    ack_action=f"plugin:{owner}:output_ack"
     panel=panel_module()
     events=[];port=None;supervisor=None;seen=asyncio.Event()
     class Bridge:
         async def websocket_send_json(self,message):
-            if message["action"]==ACTION:
+            if message["action"]==output_action:
                 encrypted=message["data"]
                 assert "bytes_b64" not in encrypted and "overlap_b64" not in encrypted
-                raw=panel.open_output(NODE,ACTION,encrypted,secrets=[SECRET])
+                raw=panel.open_output(NODE,output_action,encrypted,secrets=[SECRET])
                 events.append(raw)
                 seen.set()
                 seq=raw["seq"]
-                proof=await supervisor.invoke_action(ACK,{"request_id":f"{A}-ack-{seq}",
+                proof=await supervisor.invoke_action(ack_action,{"request_id":f"{A}-ack-{seq}",
                     "job_id":JOB,"handle_id":A,"through_seq":seq},timeout_seconds=1)
                 assert proof["ack_global_seq"]>=seq
-    register_plugin_actions(OWNER,(
+    register_plugin_actions(owner,(
         {"name":"output_frame","direction":"node_to_panel","critical":True,"protocol_version":8,"channel":"command"},
         {"name":"output_ack","direction":"panel_to_node","handler":"ack","critical":True,"protocol_version":8,"channel":"command"},
         {"name":"state_changed","direction":"node_to_panel","critical":True,"protocol_version":9,"channel":"command"},))
     try:
-        port=NodePluginRuntimePort(plugin_id=OWNER,websocket=Bridge(),config_getter=lambda:{"server":{"node_uuid":NODE}},
+        port=NodePluginRuntimePort(plugin_id=owner,websocket=Bridge(),config_getter=lambda:{"server":{"node_uuid":NODE}},
             permissions=("runtime.process","runtime.workspace"),capabilities=("process.reliable_output","process.managed","workspace"),root=tmp_path/"runtime")
         supervisor=object.__new__(PluginWorkerSupervisor)
-        supervisor._plugin_id=OWNER;supervisor._retiring=False;supervisor._runtime_port=port
+        supervisor._plugin_id=owner;supervisor._retiring=False;supervisor._runtime_port=port
         supervisor._schedule_report_flush=lambda:None
         supervisor._request=lambda *_:pytest.fail("ACK blocked on serial worker")
         # Prepare fence represents the already authenticated signed prepare.
         port._attempt_fence.bind(JOB,A,1,action="prepare",active=False)
         port.record_workload_output_request(JOB,A,1,True)
-        pub=panel.host_public_key(NODE,ACTION,JOB,A,secret=SECRET)
+        pub=panel.host_public_key(NODE,output_action,JOB,A,secret=SECRET)
         port.bind_output_envelope(JOB,A,pub)
         with pytest.raises(SecurityError):
-            port.bind_output_envelope(JOB,A,panel.host_public_key(NODE,ACTION,JOB,A,secret="other test secret abcdef0123456789"))
+            port.bind_output_envelope(JOB,A,panel.host_public_key(NODE,output_action,JOB,A,secret="other test secret abcdef0123456789"))
         with pytest.raises(SecurityError):
-            await port._open_process_output(JOB,{"job_id":JOB,"request_id":B,"phase":"launch"},ACTION)
-        output=await port._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},ACTION)
+            await port._open_process_output(JOB,{"job_id":JOB,"request_id":B,"phase":"launch"},output_action)
+        output=await port._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},output_action)
         # Real subprocess creates original bytes across both pipes in real time.
         process=await asyncio.create_subprocess_exec(sys.executable,"-u","-c",
              "import sys,time;sys.stdout.buffer.write(bytes.fromhex('1b5b33316d66697273740d'));sys.stdout.flush();time.sleep(.5);sys.stderr.buffer.write(bytes.fromhex('6572720a'));sys.stderr.flush();time.sleep(.2);sys.stdout.buffer.write(bytes.fromhex('6c6173741b5b306d0a'));sys.stdout.flush()",
              stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,start_new_session=True)
         monitor=asyncio.create_task(port._monitor_process(workload_id=JOB,process=process,timeout_seconds=10,
-                 output_action=ACTION,state_action=f"plugin:{OWNER}:state_changed",event_context={"request_id":A,"job_id":JOB,"phase":"launch"},reliable=output))
+                 output_action=output_action,state_action=f"plugin:{owner}:state_changed",event_context={"request_id":A,"job_id":JOB,"phase":"launch"},reliable=output))
         await asyncio.wait_for(seen.wait(),1)
         assert process.returncode is None
         await asyncio.wait_for(monitor,12)
@@ -89,10 +89,13 @@ async def test_actual_process_encrypted_host_stream_control_fastlane_and_termina
         with pytest.raises(SecurityError): await port.ack_reliable_output(JOB,A,len(events))
     finally:
         if port is not None: await port.close()
-        unregister_plugin_actions(OWNER)
+        unregister_plugin_actions(owner)
 
 @pytest.mark.asyncio
-async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner", ["fixture-output-a", "fixture-output-b"])
+async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, monkeypatch, owner):
+    output_action=f"plugin:{owner}:output_frame"
+    ack_action=f"plugin:{owner}:output_ack"
     """Actual signed bundle, isolated worker IPC, real child pipes, AEAD, typed RPC ACK.
     The platform account/systemd wrapper alone is replaced in this macOS fixture.
     Existing Linux native isolation security tests cover the actual wrapper.
@@ -138,7 +141,7 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         "    async def cancel_prepare(self,payload):\n"
         "        raise ValueError('host-only cancellation')\n"
         "    async def output_ack(self,payload):\n"
-        "        raise ValueError('ACK must use host fast lane')\n"
+        "        raise ValueError('ack_action must use host fast lane')\n"
         "    async def collect_manifest(self,payload):\n"
         "        raise ValueError('host-only artifact manifest')\n"
         "    async def collect_chunk(self,payload):\n"
@@ -148,7 +151,7 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         item={"name":name,"direction":direction,"critical":True,"channel":"command","protocol_version":version}
         if handler:item["handler"]=handler
         return item
-    manifest={"id":OWNER,"name":"Signed reliable output fixture","version":"1.0.0",
+    manifest={"id":owner,"name":"Signed reliable output fixture","version":"1.0.0",
        "permissions":["node.action","node.action.critical","runtime.workspace","runtime.process","runtime.artifact.upload"],
        "runtime_capabilities":["workspace","process.exec","process.managed","process.isolation","cache.managed","process.reliable_output","artifact.upload"],
        "node_actions":[action("prepare","panel_to_node","prepare"),action("launch","panel_to_node","launch"),
@@ -160,7 +163,7 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         for name,raw in (("plugin.json",json.dumps(manifest).encode()),("handler.py",handler.encode())):
             meta=tarfile.TarInfo(name);meta.size=len(raw);meta.mode=0o644;archive.addfile(meta,io.BytesIO(raw))
     bundle=buf.getvalue();issued=int(time.time())
-    sync_payload={"plugin_id":OWNER,"version":"1.0.0","bundle_url":"https://objects.invalid/reliable-fixture.tar.gz",
+    sync_payload={"plugin_id":owner,"version":"1.0.0","bundle_url":"https://objects.invalid/reliable-fixture.tar.gz",
          "sha256":hashlib.sha256(bundle).hexdigest(),"size_bytes":len(bundle),"archive_format":"tar.gz",
          "sync_request_id":"b445ac48-69e3-4aa0-8f21-6f666ec0eb99","signature_schema":"tenon.node-plugin-bundle.v2",
          "signature_scheme":"ml-dsa-87","signing_key_id":"test-publisher","bundle_signature":base64.b64encode(bytes(4627)).decode(),
@@ -169,23 +172,23 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
     manager=NodePluginManager();manager._plugins_dir=str(tmp_path/"plugins")
     cfg={"server":{"node_uuid":NODE},"safe":{"load_plugins":True},"plugin_runtime":{
         "trusted_signing_keys":[f"test-publisher:{pubkey}"],"data_root":str(tmp_path/"data"),"worker_require_os_sandbox":os.name!="nt",
-        "cache_profiles":{OWNER:{"path":str(tmp_path/"cache")}}}}
+        "cache_profiles":{owner:{"path":str(tmp_path/"cache")}}}}
     frames=[];first=asyncio.Event();terminal=asyncio.Event()
     class Bridge:
         async def websocket_send_json(self,msg):
-            if msg.get("action")==ACTION:
-                body=panel.open_output(NODE,ACTION,msg["data"],secrets=[SECRET]);frames.append(body);first.set()
+            if msg.get("action")==output_action:
+                body=panel.open_output(NODE,output_action,msg["data"],secrets=[SECRET]);frames.append(body);first.set()
                 seq=body["seq"]
-                ok,proof,error=await _invoke_plugin_core(OWNER,ACK,{"request_id":f"{A}-ack-{seq}","job_id":JOB,
+                ok,proof,error=await _invoke_plugin_core(owner,ack_action,{"request_id":f"{A}-ack-{seq}","job_id":JOB,
                     "handle_id":A,"through_seq":seq},timeout_seconds=3)
                 assert ok and proof["ack_global_seq"]>=seq and not error
-            elif msg.get("action")==f"plugin:{OWNER}:state_changed":
+            elif msg.get("action")==f"plugin:{owner}:state_changed":
                 terminal.set()
     bridge=Bridge()
     installer=NodePluginBundleInstaller(plugins_root=Path(manager._plugins_dir),download_bundle=lambda *_:bundle)
     try:
         await installer.install(parse_plugin_sync(sync_payload),manager=manager,websocket=bridge,config_getter=lambda:cfg)
-        proxy=manager.get_plugin(OWNER);assert proxy and proxy.worker_pid
+        proxy=manager.get_plugin(owner);assert proxy and proxy.worker_pid
         port=proxy._runtime
         # Only isolation wrapper is fixture-specific, real subprocess creation/pipe monitor remains actual runtime.
         monkeypatch.setattr(port,"_platform_name","linux")
@@ -194,11 +197,11 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         monkeypatch.setattr(port._system_users,"release_workload_quota",lambda *_:None)
         monkeypatch.setattr(port._system_users,"terminate_job_processes",lambda *_args,**_kwargs:None)
         payload={"job_id":JOB,"attempt_id":A,"attempt_generation":1,"request_id":A}
-        ok,proof,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:prepare",payload,timeout_seconds=10)
+        ok,proof,error=await _invoke_plugin_core(owner,f"plugin:{owner}:prepare",payload,timeout_seconds=10)
         assert ok and proof["ok"] and not error
-        public=panel.host_public_key(NODE,ACTION,JOB,A,secret=SECRET)
+        public=panel.host_public_key(NODE,output_action,JOB,A,secret=SECRET)
         launch={**payload,"request_id":A+"-launch","reliable_output":True,"output_envelope_key":public}
-        ok,proof,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:launch",launch,timeout_seconds=10)
+        ok,proof,error=await _invoke_plugin_core(owner,f"plugin:{owner}:launch",launch,timeout_seconds=10)
         assert ok and type(proof["pid"]) is int and not error
         await asyncio.wait_for(first.wait(),3)
         await asyncio.wait_for(terminal.wait(),10)
@@ -215,7 +218,7 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         import zipfile
         identity={"job_id":JOB,"attempt_id":A,"attempt_generation":1,
                   "artifact_attempt_id":"44444444-4444-4444-8444-444444444444","transfer_id":"d"*32}
-        ok,man,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:collect_manifest",{**identity,
+        ok,man,error=await _invoke_plugin_core(owner,f"plugin:{owner}:collect_manifest",{**identity,
             "request_id":"artifact-manifest","directory":"workspace/outputs","files":[
                 {"index":0,"path":".","mode":"files","pattern_kind":"glob","pattern":"run_*.pt","max_size_bytes":4096},
                 {"index":1,"path":"metrics","mode":"directory","pattern_kind":"regex","pattern":r".*\.csv","max_size_bytes":4096}]},timeout_seconds=10)
@@ -224,10 +227,10 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         assert man["files"][2]["member_count"]==1
         contents=[]
         for row in man["files"]:
-            chunk_action=f"plugin:{OWNER}:collect_chunk"
+            chunk_action=f"plugin:{owner}:collect_chunk"
             chunk_request={**identity,"request_id":f"artifact-{row['index']}","index":row["index"],"offset":0,"length":row["size_bytes"]}
             chunk_request["artifact_envelope_key"]=artifact_envelope.host_public_key(NODE,chunk_action,chunk_request,secret=SECRET)
-            ok,sealed,error=await _invoke_plugin_core(OWNER,chunk_action,chunk_request,timeout_seconds=10)
+            ok,sealed,error=await _invoke_plugin_core(owner,chunk_action,chunk_request,timeout_seconds=10)
             assert ok and not error and "body_b64" not in sealed
             content=base64.b64decode(artifact_envelope.open_chunk(NODE,chunk_action,chunk_request,sealed,secrets=[SECRET])["body_b64"])
             assert hashlib.sha256(content).hexdigest()==row["sha256"]
@@ -235,7 +238,7 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         assert contents[:2]==[b"one",b"two"]
         with zipfile.ZipFile(io.BytesIO(contents[2])) as archive:
             assert archive.namelist()==["results.csv"] and archive.read("results.csv")==b"loss,0.1"
-        ok,clean,error=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:cleanup",
+        ok,clean,error=await _invoke_plugin_core(owner,f"plugin:{owner}:cleanup",
             {**payload,"request_id":A+"-cleanup"},timeout_seconds=10)
         assert ok and not error and clean["cleaned"] and clean["output_capture_closed"] is True
         assert clean["output_ack_seq"]==clean["output_final_seq"]==len(frames)-1
@@ -243,9 +246,9 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         # positive durable host no-capture proof, not a guessed final sequence.
         job2="33333333-3333-3333-3333-333333333333"
         before_launch={"job_id":job2,"attempt_id":B,"attempt_generation":2,"request_id":B}
-        ok,_,_=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:prepare",before_launch,timeout_seconds=10)
+        ok,_,_=await _invoke_plugin_core(owner,f"plugin:{owner}:prepare",before_launch,timeout_seconds=10)
         assert ok
-        ok,clean,_=await _invoke_plugin_core(OWNER,f"plugin:{OWNER}:cleanup",before_launch,timeout_seconds=10)
+        ok,clean,_=await _invoke_plugin_core(owner,f"plugin:{owner}:cleanup",before_launch,timeout_seconds=10)
         assert ok and clean["output_no_capture"] is True and clean["output_final_seq"]==clean["output_ack_seq"]==-1
         # Unknown historical mode cannot produce no-capture merely from absent journal.
         job3="44444444-4444-4444-4444-444444444444"
@@ -255,34 +258,43 @@ async def test_mldsa_signed_worker_launch_and_rpc_ack_with_real_pipe(tmp_path, m
         await port.cleanup_workload(job3,())
         assert port.record_workload_attempt_cleanup(job3,C,3)=={}
     finally:
-        if manager.get_plugin(OWNER):
-            await asyncio.to_thread(manager.unload_plugin,OWNER)
+        if manager.get_plugin(owner):
+            # The runtime's recovery tasks belong to this event loop. Use
+            # the same lifecycle path as the async production bundle handler.
+            before = set(asyncio.all_tasks())
+            manager.unload_plugin(owner)
+            closing = set(asyncio.all_tasks()) - before
+            if closing:
+                await asyncio.gather(*closing)
         NodePluginManager.reset()
 
 @pytest.mark.asyncio
-async def test_old_closed_encrypted_journal_replay_after_new_attempt(tmp_path):
+@pytest.mark.parametrize("owner", ["fixture-output-a", "fixture-output-b"])
+async def test_old_closed_encrypted_journal_replay_after_new_attempt(tmp_path, owner):
+    output_action=f"plugin:{owner}:output_frame"
+    ack_action=f"plugin:{owner}:output_ack"
     panel=panel_module();future=asyncio.Event();raws=[];new_port=None
     class OfflineBridge:
         async def websocket_send_json(self,message): pass
     class OnlineBridge:
         async def websocket_send_json(self,message):
-            if message["action"]==ACTION:
-                data=panel.open_output(NODE,ACTION,message["data"],secrets=[SECRET])
+            if message["action"]==output_action:
+                data=panel.open_output(NODE,output_action,message["data"],secrets=[SECRET])
                 raws.append(data)
                 assert data["request_id"]==A
                 proof=await new_port.ack_reliable_output(JOB,A,data["seq"])
                 assert proof["ack_global_seq"]==0
                 future.set()
-    register_plugin_actions(OWNER,({"name":"output_frame","direction":"node_to_panel","critical":True,"protocol_version":8,"channel":"command"},))
+    register_plugin_actions(owner,({"name":"output_frame","direction":"node_to_panel","critical":True,"protocol_version":8,"channel":"command"},))
     def make(bridge):
-        return NodePluginRuntimePort(plugin_id=OWNER,websocket=bridge,config_getter=lambda:{"server":{"node_uuid":NODE}},
+        return NodePluginRuntimePort(plugin_id=owner,websocket=bridge,config_getter=lambda:{"server":{"node_uuid":NODE}},
             permissions=("runtime.process","runtime.workspace"),capabilities=("process.reliable_output","workspace"),root=tmp_path/"runtime")
     old=make(OfflineBridge())
     try:
         old._attempt_fence.bind(JOB,A,1,action="prepare",active=False)
         old.record_workload_output_request(JOB,A,1,True)
-        old.bind_output_envelope(JOB,A,panel.host_public_key(NODE,ACTION,JOB,A,secret=SECRET))
-        output=await old._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},ACTION)
+        old.bind_output_envelope(JOB,A,panel.host_public_key(NODE,output_action,JOB,A,secret=SECRET))
+        output=await old._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},output_action)
         await output.append("stdout",b"old captured bytes")
         receipt=await output.finish_capture(timeout_seconds=.02)
         assert receipt["capture_closed"] and receipt["ack_seq"]==-1
@@ -297,8 +309,8 @@ async def test_old_closed_encrypted_journal_replay_after_new_attempt(tmp_path):
             await asyncio.sleep(.02)
         assert raws and base64.b64decode(raws[0]["bytes_b64"])==b"old captured bytes"
         assert (await new_port.ack_reliable_output(JOB,A,0))["ack_global_seq"]==0
-        with pytest.raises(SecurityError):await new_port._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},ACTION)
+        with pytest.raises(SecurityError):await new_port._open_process_output(JOB,{"job_id":JOB,"request_id":A,"phase":"launch"},output_action)
         assert new_port._attempt_fence.read(JOB)[:2]==(B,2)
     finally:
         if new_port is not None:await new_port.close()
-        unregister_plugin_actions(OWNER)
+        unregister_plugin_actions(owner)

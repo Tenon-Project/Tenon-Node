@@ -616,7 +616,6 @@ def _is_link(path: Path) -> bool:
 
 
 
-_MANAGED_WORKLOAD_OWNER = "training-runner-venv"
 _MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
 
 
@@ -631,7 +630,11 @@ def _workload_attempt_barrier(root: Path, entry: Path) -> str | None:
         return None  # historical flat/non-owner scope
     if scope != "workload":
         return None
-    required = owner == _MANAGED_WORKLOAD_OWNER
+    from node_agent.plugins.managed_docker_identity import protected_workload_owners
+    try:
+        required = owner in protected_workload_owners()
+    except SecurityError:
+        return "workload_cleanup_proof_unavailable"
     descriptors: list[int] = []
     try:
         if os.name != "posix":
