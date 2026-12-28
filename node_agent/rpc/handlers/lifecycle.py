@@ -29,6 +29,7 @@ REGISTRY = RpcModuleRegistry("lifecycle")
 
 SERVICE_NAME_RE_PATTERN = r"^[A-Za-z0-9_.@-]{1,128}$"
 UPGRADE_STATE_MAX_BYTES = 4096
+_upgrade_progress_tasks: set[asyncio.Task] = set()
 
 
 def _upgrade_state_file() -> Path:
@@ -91,6 +92,61 @@ def getattr_safe_int(val: Any) -> int:
         return int(val or 0)
     except (ValueError, TypeError):
         return 0
+
+
+async def _monitor_upgrade_progress(ctx: RpcNodeContext, process: object, request_id: str) -> None:
+    """Forward fixed phase messages from the updater's own atomic state file."""
+    last_progress: tuple[str, int] | None = None
+    state_file = _upgrade_state_file()
+    # The process is detached and may restart its caller. The terminal receipt
+    # remains the responsibility of the existing post-reconnect path.
+    while True:
+        try:
+            file_stat = state_file.lstat()
+            if stat.S_ISREG(file_stat.st_mode) and 0 < file_stat.st_size <= UPGRADE_STATE_MAX_BYTES:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(state, dict) and state.get("request_id") == request_id:
+                    if state.get("status") == "running":
+                        message = state.get("message")
+                        percent = state.get("percent", 0)
+                        if isinstance(message, str) and type(percent) is int and 0 <= percent < 100:
+                            progress = (message[:512], percent)
+                            if progress != last_progress:
+                                await ctx.outbound.emit_event(async_events_pb2.AsyncNodeEvent(
+                                    upgrade_status=async_events_pb2.UpgradeStatusEvent(
+                                        request_id=request_id,
+                                        phase="progress",
+                                        version=str(state.get("version") or "")[:64],
+                                        message=progress[0],
+                                        percent=percent,
+                                    )
+                                ))
+                                last_progress = progress
+                    elif state.get("status") == "failed":
+                        # Failure may occur before restarting the Agent. Send the
+                        # same terminal receipt now rather than waiting for a
+                        # reconnect that will never happen.
+                        await report_upgrade_outcome(ctx)
+                        return
+                    elif state.get("status") == "completed":
+                        return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        exit_code = process.poll()
+        if exit_code is not None:
+            if exit_code != 0:
+                # Bash can terminate before writing a state receipt (e.g. a
+                # failed command under set -e). Report the real exit code,
+                # without forwarding potentially secret-bearing stderr.
+                await ctx.outbound.emit_event(async_events_pb2.AsyncNodeEvent(
+                    upgrade_status=async_events_pb2.UpgradeStatusEvent(
+                        request_id=request_id, phase="failed",
+                        error=f"升级脚本异常退出（退出码 {exit_code}）",
+                        message=f"升级脚本异常退出（退出码 {exit_code}）",
+                    )
+                ))
+            return
+        await asyncio.sleep(0.5)
 
 
 async def report_upgrade_outcome(ctx: RpcNodeContext) -> None:
@@ -344,6 +400,9 @@ async def trigger_agent_upgrade(stream: Any) -> None:
             )
         )
     )
+    monitor = asyncio.create_task(_monitor_upgrade_progress(ctx, process, request_id))
+    _upgrade_progress_tasks.add(monitor)
+    monitor.add_done_callback(_upgrade_progress_tasks.discard)
     await stream.send_message(
         node_control_pb2.TriggerAgentUpgradeResponse(
             request_id=request_id,

@@ -30,6 +30,9 @@ GATEWAY_ENDPOINT=""
 BOOTSTRAP_TOKEN=""
 
 log() { printf '[upgrade] %s\n' "$*" >&2; }
+# Only fixed, user-safe phase messages are sent back to the Panel. Shell/curl/pip
+# stderr is intentionally not captured: it can contain credentials or signed URLs.
+progress() { log "$2"; _write_state "running" "$2" "$1"; }
 die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; _write_state "failed" "$*"; exit 1; }
 
 # ---- 网络重试参数（可用环境变量调整特殊网络环境，非法值回落默认） ----
@@ -158,7 +161,8 @@ verify_sha256() {
 }
 
 _write_state() {
-  local status="$1" message="$2"
+  local status="$1" message="$2" percent="${3:-0}"
+  [[ "$status" == "completed" ]] && percent=100
   local escaped_message escaped_version temp_file
   escaped_message="${message//$'\n'/ }"
   escaped_message="${escaped_message//\\/\\\\}"
@@ -167,8 +171,8 @@ _write_state() {
   escaped_version="${escaped_version//\"/\\\"}"
   mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
   temp_file="${STATE_FILE}.tmp.$$"
-  (umask 077 && printf '{"request_id":"%s","version":"%s","status":"%s","message":"%s","timestamp":"%s"}\n' \
-    "$REQUEST_ID" "$escaped_version" "$status" "$escaped_message" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$temp_file") 2>/dev/null || return 0
+  (umask 077 && printf '{"request_id":"%s","version":"%s","status":"%s","message":"%s","percent":%s,"timestamp":"%s"}\n' \
+    "$REQUEST_ID" "$escaped_version" "$status" "$escaped_message" "$percent" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$temp_file") 2>/dev/null || return 0
   mv -f "$temp_file" "$STATE_FILE" 2>/dev/null || rm -f "$temp_file"
 }
 
@@ -209,7 +213,7 @@ main() {
   fi
 
   # 1. 下载并校验源码包
-  log "下载源码包"
+  progress 10 "下载源码包"
   local src_archive="${tmp_dir}/source.tar.gz"
   # 不跟随重定向，避免初始 URL 校验后被跳转至未授权私网或元数据地址（download_with_retry no-redirect 保持该语义）
   download_with_retry no-redirect "$SOURCE_URL" "$src_archive" || die "源码包下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
@@ -221,7 +225,7 @@ main() {
   fi
 
   # 2. 下载并校验 requirements
-  log "下载 requirements"
+  progress 25 "下载 requirements"
   local req_file="${tmp_dir}/requirements.txt"
   download_with_retry no-redirect "$REQUIREMENTS_URL" "$req_file" || die "requirements 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$req_file" "$REQUIREMENTS_SHA256"
@@ -229,7 +233,7 @@ main() {
   # 3. 可选 wheelhouse
   local wh_dir=""
   if [[ -n "$WHEELHOUSE_URL" ]]; then
-    log "下载 wheelhouse"
+    progress 35 "下载 wheelhouse"
     wh_dir="${tmp_dir}/wheelhouse"
     mkdir -p "$wh_dir"
     download_with_retry no-redirect "$WHEELHOUSE_URL" "${wh_dir}/wheelhouse.tar.gz" || die "wheelhouse 下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
@@ -238,7 +242,7 @@ main() {
   fi
 
   # 4. 备份当前安装目录（排除 venv 与 data，避免备份过大）
-  log "备份当前版本"
+  progress 45 "备份当前版本"
   local backup="${INSTALL_DIR}.bak"
   if [[ -d "$INSTALL_DIR" ]]; then
     rm -rf "$backup"
@@ -246,7 +250,7 @@ main() {
   fi
 
   # 5. 解包新源码到临时目录
-  log "解包新源码"
+  progress 55 "解包新源码"
   local staging="${tmp_dir}/staging"
   mkdir -p "$staging"
   tar -xzf "$src_archive" -C "$staging"
@@ -261,7 +265,7 @@ main() {
   fi
 
   # 6. 更新依赖（在新源码就位前，用现有 venv pip install 新 requirements）
-  log "更新依赖"
+  progress 65 "更新依赖"
   if [[ -n "$wh_dir" ]]; then
     pip_install_with_retry --no-index --find-links "$wh_dir" -r "$req_file" || {
       log "依赖更新失败，回滚备份"
@@ -281,7 +285,7 @@ main() {
   fi
 
   # 7. 仅替换源码文件，保留运行时目录及配置。
-  log "替换源码文件"
+  progress 85 "替换源码文件"
   replace_source_tree "$content_root" "$INSTALL_DIR" || die "替换源码文件失败，已保留升级备份"
   if [[ -f "${INSTALL_DIR}/config.toml" ]]; then
     chmod 0600 "${INSTALL_DIR}/config.toml"
