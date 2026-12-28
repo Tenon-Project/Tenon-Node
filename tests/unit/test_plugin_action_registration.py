@@ -114,6 +114,44 @@ class PluginActionRegistrationTests(unittest.TestCase):
         self.assertTrue(needs_signature(registered[0]))
         self.assertEqual(get_channel(registered[0]), "command")
 
+    def test_explicit_signature_requirement_remains_strict(self) -> None:
+        """显式或默认声明均强制签名，拒绝任何伪造关闭验签的值。"""
+        definitions = (
+            {"name": "prepare", "handler": "handle_prepare", "needs_signature": True},
+            {"name": "status", "handler": "handle_status"},
+        )
+        registered = register_plugin_actions(self.plugin_id, definitions)
+        for action in registered:
+            self.assertTrue(needs_signature(action))
+            self.assertTrue(get_all_actions()[action].critical)
+        for disabled in (False, 0, 1, "true", "false", "", None, [], {}):
+            with self.subTest(value=disabled):
+                with self.assertRaisesRegex(ValueError, "needs_signature"):
+                    register_plugin_actions(self.plugin_id, (
+                        {"name": "bypass", "handler": "handle_bypass", "needs_signature": disabled},
+                    ))
+                self.assertNotIn(f"plugin:{self.plugin_id}:bypass", get_all_actions())
+                self.assertTrue(needs_signature(f"plugin:{self.plugin_id}:bypass"))
+                for action in registered:
+                    self.assertTrue(get_all_actions()[action].critical)
+
+    def test_ups_driver_manifest_all_actions_require_signatures(self) -> None:
+        """面板实际 UPS 插件 manifest 契约与节点签名策略一致。"""
+        manifest = (Path(__file__).resolve().parents[3] / "src/plugins/ups/ups-driver-nut/node/plugin.json")
+        if not manifest.is_file():
+            self.skipTest("需要检测面板和节点联合源码工作区的真实 manifest")
+        definitions = json.loads(manifest.read_text(encoding="utf-8"))["node_actions"]
+        registered = register_plugin_actions(self.plugin_id, definitions)
+        self.assertEqual(len(registered), 16)
+        for action, definition in zip(registered, definitions):
+            with self.subTest(action=action):
+                self.assertTrue(definition["needs_signature"] is True)
+                spec = get_all_actions()[action]
+                self.assertTrue(spec.critical)
+                self.assertTrue(needs_signature(action))
+                self.assertEqual(spec.direction, definition["direction"])
+                self.assertEqual(spec.safe_flag, "load_plugins")
+
     def test_unregister_removes_only_owned_actions(self) -> None:
         """卸载插件时只能删除该插件拥有的动态 action。"""
         register_plugin_actions(self.plugin_id, (

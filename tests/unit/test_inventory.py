@@ -1,4 +1,5 @@
 import asyncio
+import io
 from unittest.mock import patch
 
 from node_agent.gen.tenon_proto.tenon.node.v1 import diagnostics_pb2
@@ -56,6 +57,45 @@ def test_security_inventory_is_allowlisted_and_never_returns_configuration_value
         "node_upgrade": False,
     }
     assert "must-not-leak" not in repr(summary)
+
+
+def test_cpu_model_reads_real_linux_brand_not_processor_architecture():
+    from node_agent.services.inventory import _cpu_model
+
+    with patch("node_agent.services.inventory.platform.system", return_value="Linux"), patch(
+        "node_agent.services.inventory.platform.machine", return_value="x86_64",
+    ), patch("node_agent.services.inventory.Path.open", return_value=io.BytesIO(
+        b"processor : 0\nmodel name : Intel(R) Xeon(R) Gold 5218 CPU @ 2.30GHz\n"
+    )), patch("node_agent.services.inventory._command_text") as fallback:
+        assert _cpu_model() == "Intel(R) Xeon(R) Gold 5218 CPU @ 2.30GHz"
+        fallback.assert_not_called()
+
+
+def test_cpu_model_falls_back_to_lscpu_for_arm_and_unknown_is_not_architecture():
+    from node_agent.services.inventory import _cpu_model
+
+    with patch("node_agent.services.inventory.platform.system", return_value="Linux"), patch(
+        "node_agent.services.inventory.platform.machine", return_value="aarch64",
+    ), patch("node_agent.services.inventory.Path.open", side_effect=OSError), patch(
+        "node_agent.services.inventory._command_text",
+        return_value='{"lscpu":[{"field":"Model name:","data":"Cortex-A72"}]}',
+    ) as command:
+        assert _cpu_model() == "Cortex-A72"
+        command.assert_called_once_with(("env", "LC_ALL=C", "lscpu", "--json"))
+        command.return_value='{"lscpu":[{"field":"Model name:","data":"aarch64"}]}'
+        assert _cpu_model() == ""
+
+
+def test_cpu_model_uses_darwin_brand_string_and_rejects_architecture():
+    from node_agent.services.inventory import _cpu_model
+
+    with patch("node_agent.services.inventory.platform.system", return_value="Darwin"), patch(
+        "node_agent.services.inventory.platform.machine", return_value="arm64",
+    ), patch("node_agent.services.inventory._command_text", return_value="Apple M4 Pro\n") as command:
+        assert _cpu_model() == "Apple M4 Pro"
+        command.assert_called_once_with(("sysctl", "-n", "machdep.cpu.brand_string"))
+        command.return_value = "arm64"
+        assert _cpu_model() == ""
 
 
 def test_inventory_includes_bounded_hardware_runtime_and_security_projection():

@@ -1,11 +1,13 @@
 """节点硬件与系统清单采集，输出有界的结构化只读快照。"""
 from __future__ import annotations
 
+import json
 import os
 import platform
 import socket
 import subprocess
 from collections.abc import Mapping
+from pathlib import Path
 
 from node_agent.services.accelerator_inventory import VENDOR_METADATA_FIELDS, collect_accelerators
 
@@ -86,6 +88,63 @@ def _time_sync_state() -> str:
     return _time_synchronization_state(timeout_seconds=2)
 
 
+def _cpu_model_text(value: object) -> str:
+    """清理硬件型号，拒绝误将架构标记作为型号。"""
+    if not isinstance(value, str):
+        return ""
+    model = " ".join(value.split())[:256]
+    known_arches = {"x86_64", "x86-64", "amd64", "x64", "i386", "i686", "aarch64",
+                    "arm64", "arm", "armv7l", "loongarch64", "riscv64", "ppc64le", "s390x"}
+    if model.casefold() in known_arches | {platform.machine().casefold()}:
+        return ""
+    return model if all(ord(char) >= 32 and ord(char) != 127 for char in model) else ""
+
+
+def _linux_cpu_model() -> str:
+    """从 Linux 的固定硬件信息源读取品牌/型号，绝不回退为 CPU 架构。"""
+    try:
+        with Path("/proc/cpuinfo").open("rb") as stream:
+            raw = stream.read(_MAX_COMMAND_OUTPUT).decode("utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    for line in raw.splitlines():
+        field, sep, value = line.partition(":")
+        if sep and field.strip().casefold() in {"model name", "cpu model"}:
+            model = _cpu_model_text(value)
+            if model:
+                return model
+    # 某些 ARM/Linux 内核不提供 model name，lscpu 能识别 CPU part。
+    try:
+        payload = json.loads(_command_text(("env", "LC_ALL=C", "lscpu", "--json")))
+        rows = payload.get("lscpu", []) if isinstance(payload, dict) else []
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and str(row.get("field", "")).strip().rstrip(":").casefold() == "model name":
+                model = _cpu_model_text(row.get("data"))
+                if model:
+                    return model
+    except (ValueError, TypeError):
+        pass
+    return ""
+
+
+def _cpu_model() -> str:
+    """获取已安装处理器的真实型号；无法获取时返回空字符串。"""
+    system = platform.system()
+    if system == "Linux":
+        return _linux_cpu_model()
+    if system == "Darwin":
+        return _cpu_model_text(_command_text(("sysctl", "-n", "machdep.cpu.brand_string")))
+    if system == "Windows":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            return _cpu_model_text(value)
+        except (ImportError, OSError):
+            return ""
+    return ""
+
+
 def _psutil_inventory(snapshot: dict[str, object]) -> None:
     try:
         import psutil
@@ -95,7 +154,7 @@ def _psutil_inventory(snapshot: dict[str, object]) -> None:
     memory = psutil.virtual_memory()
     snapshot["memory_total_bytes"] = int(memory.total)
     snapshot["cpu"] = {
-        "model": platform.processor()[:256],
+        "model": _cpu_model(),
         "physical_count": int(psutil.cpu_count(logical=False) or 0),
         "logical_count": int(psutil.cpu_count(logical=True) or 0),
     }

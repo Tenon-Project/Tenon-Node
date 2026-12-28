@@ -180,6 +180,21 @@ def test_certificate_manager_detects_missing_or_valid_identity(tmp_path: Path) -
     assert "BEGIN CERTIFICATE REQUEST" in csr
 
 
+def test_csr_keeps_unicode_display_name_out_of_dns_identity() -> None:
+    node_uuid = "06b41aa1-2fe8-4f0e-8103-ebda022d8896"
+    for display_name in ("边缘网关", "GPU server 组一", "edge-gateway", ""):
+        key_pem, csr_pem = generate_ecdsa_p256_csr(node_uuid, display_name)
+        csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+        key = serialization.load_pem_private_key(key_pem, password=None)
+        assert csr.is_signature_valid
+        assert csr.public_key().public_numbers() == key.public_key().public_numbers()
+        assert csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == node_uuid
+        ous = csr.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+        assert [ou.value for ou in ous] == ([display_name] if display_name else [])
+        san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        assert san.get_values_for_type(x509.DNSName) == [node_uuid]
+
+
 def test_init_config_converts_heartbeat_ms_to_seconds() -> None:
     """面板心跳间隔以毫秒下发，Runner 必须换算为秒并保持秒级下限。"""
     client = NodeGrpcTunnelClient(

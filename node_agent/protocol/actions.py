@@ -36,6 +36,7 @@ _PLUGIN_ACTION_FIELDS = frozenset({
     "name",
     "direction",
     "critical",
+    "needs_signature",
     "protocol_version",
     "channel",
     "handler",
@@ -110,6 +111,9 @@ def _plugin_action_spec(plugin_id: str, definition: object) -> ActionSpec:
     critical = values.get("critical", True)
     if critical is not True:
         raise ValueError("插件 action 必须声明为 critical")
+    # 兼容显式签名声明，但必须是严格布尔 True，任何插件均不能关闭验签。
+    if values.get("needs_signature", True) is not True:
+        raise ValueError("插件 action needs_signature 必须为 true")
     protocol_version = values.get("protocol_version", 1)
     if isinstance(protocol_version, bool) or not isinstance(protocol_version, int):
         raise ValueError("插件 action protocol_version 必须是正整数")

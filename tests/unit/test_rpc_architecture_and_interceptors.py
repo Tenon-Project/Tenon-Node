@@ -225,6 +225,42 @@ async def test_signature_verify_interceptor_blocks_tamper_expired_and_replay() -
 
 
 @pytest.mark.asyncio
+async def test_ups_plugin_invoke_requires_valid_signature_and_rejects_replay() -> None:
+    """实际 UPS 插件 RPC 先验签，再进入插件执行；禁止无签名、篡改和回放。"""
+    from node_agent.gen.tenon_proto.tenon.node.v1 import plugin_pb2
+    from node_agent.rpc.handlers import plugins
+
+    method = "/tenon.node.v1.PluginService/Invoke"
+    token = "ups-signature-test-token"
+    spec = plugins.REGISTRY.export()[method]
+    assert spec.critical is True
+    assert spec.safe_flag == "load_plugins"
+    ctx = _new_ctx(safe={"load_plugins": True}, token=token)
+    wrapped = wrap_endpoint_with_interceptors(spec, lambda: ctx)
+    req = plugin_pb2.PluginInvokeRequest(
+        plugin_id="ups-driver-nut", action="discover", request_id="ups-1", payload_json=b"{}",
+    )
+    meta = generate_grpc_signature(token, method, req.SerializeToString(deterministic=True))
+    forged = plugin_pb2.PluginInvokeRequest(
+        plugin_id="ups-driver-nut", action="protection_action", request_id="ups-1", payload_json=b"{}",
+    )
+    with patch.object(plugins, "_invoke_plugin_core", return_value=(True, {"ok": True}, "")) as invoke:
+        for message, metadata in ((req, {}), (forged, meta)):
+            with pytest.raises(GRPCError) as exc_info:
+                await wrapped(_FakeStream(message, metadata))
+            assert exc_info.value.status == Status.PERMISSION_DENIED
+        invoke.assert_not_awaited()
+        stream = _FakeStream(req, meta)
+        await wrapped(stream)
+        assert stream.responses[0].ok is True
+        invoke.assert_awaited_once()
+        with pytest.raises(GRPCError) as exc_replay:
+            await wrapped(_FakeStream(req, meta))
+        assert exc_replay.value.status == Status.PERMISSION_DENIED
+        invoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_safe_flag_and_storage_switch_gate_interceptor(tmp_path: Path) -> None:
     token = "gate-secret"
     method = "/tenon.node.v1.FileService/Write"

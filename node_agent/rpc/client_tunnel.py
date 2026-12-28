@@ -156,9 +156,9 @@ def generate_ecdsa_p256_csr(node_uuid: str, node_name: str = "") -> tuple[bytes,
     if node_name:
         attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, str(node_name)[:64]))
     builder = x509.CertificateSigningRequestBuilder().subject_name(x509.Name(attrs))
+    # 节点名称是可包含 Unicode 和空格的显示标签，不是 DNS 身份。
+    # UUID 是唯一稳定的节点标识；面板按授权的 UUID 签发 SPIFFE URI。
     san_names: list[x509.GeneralName] = [x509.DNSName(str(node_uuid))]
-    if node_name:
-        san_names.append(x509.DNSName(str(node_name)))
     builder = builder.add_extension(x509.SubjectAlternativeName(san_names), critical=False)
     csr = builder.sign(private_key, hashes.SHA256())
 
