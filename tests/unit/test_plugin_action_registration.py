@@ -135,22 +135,31 @@ class PluginActionRegistrationTests(unittest.TestCase):
                 for action in registered:
                     self.assertTrue(get_all_actions()[action].critical)
 
-    def test_ups_driver_manifest_all_actions_require_signatures(self) -> None:
-        """面板实际 UPS 插件 manifest 契约与节点签名策略一致。"""
-        manifest = (Path(__file__).resolve().parents[3] / "src/plugins/ups/ups-driver-nut/node/plugin.json")
-        if not manifest.is_file():
+    def test_builtin_node_bundle_manifests_all_actions_declare_valid_signature_policy(self) -> None:
+        """面板内置节点 bundle 清单中的动作声明与节点签名策略一致（不硬编码特定业务插件名）。"""
+        plugins_root = Path(__file__).resolve().parents[3] / "src" / "plugins"
+        if not plugins_root.is_dir():
             self.skipTest("需要检测面板和节点联合源码工作区的真实 manifest")
-        definitions = json.loads(manifest.read_text(encoding="utf-8"))["node_actions"]
-        registered = register_plugin_actions(self.plugin_id, definitions)
-        self.assertEqual(len(registered), 16)
-        for action, definition in zip(registered, definitions):
-            with self.subTest(action=action):
-                self.assertTrue(definition["needs_signature"] is True)
-                spec = get_all_actions()[action]
-                self.assertTrue(spec.critical)
-                self.assertTrue(needs_signature(action))
-                self.assertEqual(spec.direction, definition["direction"])
-                self.assertEqual(spec.safe_flag, "load_plugins")
+        manifests = sorted(plugins_root.glob("**/node/plugin.json"))
+        if not manifests:
+            self.skipTest("当前工作区无内置 node/plugin.json 清单")
+        for idx, manifest in enumerate(manifests):
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+            definitions = payload.get("node_actions") or []
+            if not definitions:
+                continue
+            scoped_id = f"{self.plugin_id}_{idx}"
+            registered = register_plugin_actions(scoped_id, definitions)
+            self.assertEqual(len(registered), len(definitions))
+            for action, definition in zip(registered, definitions):
+                with self.subTest(manifest=manifest.parent.parent.name, action=action):
+                    if "needs_signature" in definition:
+                        self.assertIs(definition["needs_signature"], True)
+                    spec = get_all_actions()[action]
+                    self.assertTrue(spec.critical)
+                    self.assertTrue(needs_signature(action))
+                    self.assertEqual(spec.direction, definition["direction"])
+                    self.assertEqual(spec.safe_flag, "load_plugins")
 
     def test_unregister_removes_only_owned_actions(self) -> None:
         """卸载插件时只能删除该插件拥有的动态 action。"""

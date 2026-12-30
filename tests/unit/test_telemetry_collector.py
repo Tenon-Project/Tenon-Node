@@ -9,6 +9,30 @@ from unittest.mock import AsyncMock, patch
 from node_agent.rpc import client_tunnel
 
 
+def test_telemetry_period_includes_sampling_and_skips_missed_ticks(monkeypatch):
+    from unittest.mock import MagicMock
+
+    async def exercise():
+        client = SimpleNamespace(_closing=False, _services=None, _telemetry_interval=5)
+        stream = AsyncMock()
+        stub = MagicMock()
+        stub.PushTelemetry.open.return_value.__aenter__.return_value = stream
+        waits = []
+
+        async def sleep(delay):
+            waits.append(delay)
+            client._closing = len(waits) == 2
+
+        ticks = iter([0, 0.25, 5, 11])
+        monkeypatch.setattr(client_tunnel, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        monkeypatch.setattr(client_tunnel, "asyncio", SimpleNamespace(sleep=sleep))
+        monkeypatch.setattr(client_tunnel, "_collect_telemetry_batch_proto", AsyncMock())
+        await client_tunnel.NodeGrpcTunnelClient._telemetry_loop(client, stub, "example")
+        assert waits == [4.75, 4]
+
+    asyncio.run(exercise())
+
+
 def _fake_psutil() -> SimpleNamespace:
     def cpu_percent(*, interval=None, percpu=False):
         return [10.0, 20.0] if percpu else 12.5

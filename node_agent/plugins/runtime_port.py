@@ -1801,6 +1801,7 @@ class NodePluginRuntimePort:
             raise SecurityError("offline install requires wheel directories")
         ledger = self._artifact_ledger._read()
         wheel_count = 0
+        downloads = []
         for index in range(0, len(links), 2):
             path = Path(links[index + 1])
             if links[index] != "--find-links" or not path.is_dir() or path.resolve() != path or workload_root not in path.parents:
@@ -1813,6 +1814,15 @@ class NodePluginRuntimePort:
                 if wheel.suffix != ".whl" or wheel.is_symlink():
                     raise SecurityError("find-links directory contains unapproved artifacts")
                 record = ledger.get(self._artifact_ledger._relative_key(wheel), {})
+                if record.get("source") == "download":
+                    if (len(links) != 2 or not re.fullmatch("[0-9a-f]{64}", path.name)
+                            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,250}\.whl", wheel.name)
+                            or not self._artifact_ledger.is_verified_file(wheel)):
+                        raise SecurityError("unverified offline wheel")
+                    downloads.append(f"{wheel.name}:{record['sha256']}:{wheel.stat().st_size}\n")
+                    _installer.validate_wheel_dependencies(wheel)
+                    wheel_count += 1
+                    continue
                 digest = str(record.get("archive_sha256") or "")
                 if not expected_digest:
                     expected_digest = validate_sha256(digest, "verified archive sha256")
@@ -1820,6 +1830,11 @@ class NodePluginRuntimePort:
                     raise SecurityError("wheel is not verified for selected package cache")
                 _installer.validate_wheel_dependencies(wheel)
                 wheel_count += 1
+        if downloads:
+            manifest = hashlib.sha256("".join(sorted(downloads, key=lambda s: s.split(":", 1)[0])).encode()).hexdigest()
+            if (wheel_count != len(downloads) or len(downloads) > 512 or manifest != Path(links[1]).name
+                    or expected_digest and manifest != expected_digest):
+                raise SecurityError("offline wheel manifest mismatch")
         if not wheel_count:
             raise SecurityError("offline installer requires verified wheels")
 

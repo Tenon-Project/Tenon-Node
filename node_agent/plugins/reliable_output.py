@@ -873,7 +873,7 @@ class ReliableProcessOutput:
         return {"request_id":self.identity.handle,"job_id":self.identity.job,"phase":"launch",
                 "seq":frame.sequence,"stream":frame.stream,"stream_offset":frame.stream_offset,
                 "bytes_b64":base64.b64encode(frame.data).decode("ascii"),
-                "overlap_b64":base64.b64encode(frame.overlap).decode("ascii"),
+                "tail_digest":digest((frame.overlap + frame.data)[-MAX_OVERLAP_BYTES:]),
                 "raw_digest":frame.raw_digest,"overlap_digest":digest(frame.overlap)}
 
     async def _delivery_loop(self):

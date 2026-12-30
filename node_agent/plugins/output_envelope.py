@@ -26,6 +26,7 @@ _POS = 2**53-1
 _META = ("job_id","request_id","seq","stream","stream_offset")
 _FIELDS = frozenset((*_META,"version","key_id","ephemeral_public","nonce","ciphertext_b64"))
 _RAW_FIELDS = frozenset((*_META,"phase","bytes_b64","overlap_b64","raw_digest","overlap_digest"))
+_DELTA_FIELDS = (_RAW_FIELDS - {"overlap_b64"}) | {"tail_digest"}
 
 class OutputEnvelopeError(ValueError):
     pass
@@ -69,7 +70,7 @@ def _derive(shared,aad):
                 info=_DOMAIN+b"/aead/"+hashlib.sha256(aad).digest()).derive(shared)
 
 def seal_output(node_uuid,action,payload,public_key):
-    if type(payload) is not dict or set(payload)!=_RAW_FIELDS or payload.get("phase")!="launch":
+    if type(payload) is not dict or set(payload) not in (_RAW_FIELDS, _DELTA_FIELDS) or payload.get("phase")!="launch":
         raise OutputEnvelopeError("invalid source output frame")
     recipient=_public(public_key)
     metadata=_meta(node_uuid,action,payload)

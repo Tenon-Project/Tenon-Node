@@ -71,6 +71,36 @@ def runtime_port(tmp_path: Path):
         unregister_plugin_actions("sample-runtime")
 
 
+def test_offline_downloads_require_exact_manifest_and_ledger(runtime_port, monkeypatch):
+    import hashlib
+    from node_agent.plugins.runtime_port import _installer
+
+    port, _ = runtime_port
+    root = port._resolve("workload", "job-1", "")
+    root.mkdir(parents=True, exist_ok=True)
+    requirements = root / "requirements.txt"
+    requirements.write_bytes(b"demo==1\n")
+    port._artifact_ledger.record_file(requirements, hashlib.sha256(requirements.read_bytes()).hexdigest())
+    name = "demo-1-py3-none-any.whl"
+    digest = hashlib.sha256(b"wheel").hexdigest()
+    manifest = hashlib.sha256(f"{name}:{digest}:5\n".encode()).hexdigest()
+    directory = root / manifest
+    directory.mkdir()
+    wheel = directory / name
+    wheel.write_bytes(b"wheel")
+    links = ("--find-links", str(directory))
+    monkeypatch.setattr(_installer, "validate_wheel_dependencies", lambda path: None)
+    with pytest.raises(SecurityError):
+        port._validate_offline_package_sources(str(requirements), links, "job-1")
+    port._artifact_ledger.record_file(wheel, digest)
+    port._validate_offline_package_sources(str(requirements), links, "job-1", manifest)
+    with pytest.raises(SecurityError):
+        port._validate_offline_package_sources(str(requirements), links, "job-1", "0" * 64)
+    wheel.write_bytes(b"other")
+    with pytest.raises(SecurityError):
+        port._validate_offline_package_sources(str(requirements), links, "job-1")
+
+
 def test_versioned_host_python_restricts_executables(runtime_port, monkeypatch):
     port, _ = runtime_port
     native = f"python{sys.version_info.major}.{sys.version_info.minor}"

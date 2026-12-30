@@ -1,4 +1,4 @@
-"""12 个高内聚 gRPC 领域处理器模块。"""
+"""13 个高内聚 gRPC 领域处理器模块。"""
 from __future__ import annotations
 
 from node_agent.rpc.handlers import (
@@ -10,6 +10,8 @@ from node_agent.rpc.handlers import (
     plugins,
     process,
     remote_desktop,
+    service_endpoints,
+    service_proxy,
     storage,
     system_management,
     system_operations,
@@ -25,6 +27,8 @@ __all__ = [
     "plugins",
     "process",
     "remote_desktop",
+    "service_endpoints",
+    "service_proxy",
     "storage",
     "system_management",
     "system_operations",

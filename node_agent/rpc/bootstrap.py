@@ -1,4 +1,4 @@
-"""显式聚合 12 个领域模块 RPC 注册表并与 proto 安全策略执行双向门禁校验。"""
+"""显式聚合 13 个领域模块 RPC 注册表并与 proto 安全策略执行双向门禁校验。"""
 from __future__ import annotations
 
 from types import MappingProxyType
@@ -18,6 +18,7 @@ from node_agent.rpc.handlers import (
     plugins,
     process,
     remote_desktop,
+    service_proxy,
     storage,
     system_management,
     system_operations,
@@ -47,6 +48,7 @@ _DOMAIN_REGISTRIES = (
     system_management.REGISTRY,
     diagnostics.REGISTRY,
     plugins.REGISTRY,
+    service_proxy.REGISTRY,
 )
 
 

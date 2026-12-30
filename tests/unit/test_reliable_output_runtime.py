@@ -38,6 +38,7 @@ async def test_actual_process_encrypted_host_stream_control_fastlane_and_termina
                 encrypted=message["data"]
                 assert "bytes_b64" not in encrypted and "overlap_b64" not in encrypted
                 raw=panel.open_output(NODE,output_action,encrypted,secrets=[SECRET])
+                assert "overlap_b64" not in raw and len(raw["tail_digest"]) == 64
                 events.append(raw)
                 seen.set()
                 seq=raw["seq"]

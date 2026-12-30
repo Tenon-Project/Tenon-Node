@@ -110,6 +110,7 @@ _DEFAULT_CAPABILITIES: tuple[str, ...] = (
     "storage_config",
     "docker_builder_prune",
     "grpc_reverse_tunnel",
+    "service_proxy_v1",
 )
 
 _SAFE_FLAG_KEYS: tuple[tuple[str, bool], ...] = (
@@ -1127,6 +1128,7 @@ class NodeGrpcTunnelClient:
         seq = 0
         async with stub.PushTelemetry.open() as stream:
             while not self._closing:
+                started = time.monotonic()
                 seq += 1
                 per_proc_samples = (
                     await self._services.per_proc_gpu.drain_samples()
@@ -1135,7 +1137,8 @@ class NodeGrpcTunnelClient:
                 )
                 batch = await _collect_telemetry_batch_proto(node_uuid, seq, per_proc_samples)
                 await stream.send_message(batch)
-                await asyncio.sleep(self._telemetry_interval)
+                elapsed = time.monotonic() - started
+                await asyncio.sleep(self._telemetry_interval - elapsed % self._telemetry_interval)
             await stream.end()
             await stream.recv_message()
 
