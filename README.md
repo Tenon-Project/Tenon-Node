@@ -1,10 +1,6 @@
 # Tenon-Node
 
-使用宿主 Docker 套接字的容器化节点须在 `config.toml` 的 `[safe]` 中配置 `host_data_root`。例如将宿主机 `/srv/tenon/data` 挂到节点容器 `/app/data` 时，填写 `host_data_root = "/srv/tenon/data"` 并重启节点。裸机节点可留空。若容器化节点需启用按进程 GPU 采样归因（NVML PID 关联兄弟训练容器进程），还须以 `pid: host`（`docker run --pid=host`）启动节点容器。
-
 **Tenon** 集群管理系统的跨平台节点客户端（Node Agent），负责与控制面板保持安全长连接、采集主机与加速器遥测数据、执行受控指令，并运行沙箱化的节点侧插件。
-
-> 源自开源项目 [ServerManager-Node](https://github.com/infinite-superstring/ServerManager-Node)，沿用原仓库 GPL-3.0 协议。本仓库通常作为 git 子模块挂载在 [Tenon](https://github.com/skyfsj/Tenon) 主仓的 `node/` 目录下。
 
 ## 主要功能
 
@@ -43,6 +39,10 @@ pip install -r requirements.txt
 python3 -m node_agent cli config init
 python3 main.py
 ```
+
+### 配置提示
+
+使用宿主 Docker 套接字的容器化节点须在 `config.toml` 的 `[safe]` 中配置 `host_data_root`。例如将宿主机 `/srv/tenon/data` 挂到节点容器 `/app/data` 时，填写 `host_data_root = "/srv/tenon/data"` 并重启节点。裸机节点可留空。若容器化节点需启用按进程 GPU 采样归因（NVML PID 关联兄弟训练容器进程），还须以 `pid: host`（`docker run --pid=host`）启动节点容器。
 
 ### 打包可执行文件
 
@@ -100,4 +100,4 @@ python3 scripts/check_action_registry_parity.py --node-repo ./node --contract sr
 
 ## 许可证
 
-本仓库沿用 **GNU General Public License v3.0 (GPLv3)** 许可协议，详见 [LICENSE](./LICENSE)。
+沿用上游 [ServerManager-Node](https://github.com/infinite-superstring/ServerManager-Node) 的 **GPLv3** 协议，详见 [LICENSE](./LICENSE)。
