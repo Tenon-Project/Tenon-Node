@@ -69,6 +69,24 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SCOPES = frozenset({"workload", "cache", "retained"})
 
 
+async def _complete_storage_io(operation: Callable[[], None]) -> None:
+    """在线程中执行存储操作，取消时等待其结束后再释放调用方租约。"""
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
 def _os_replace(source: Path, destination: Path) -> None:
     """``os.replace`` 的路径包装（类型收紧 + 统一入口便于测试打桩）。"""
     os.replace(source, destination)
@@ -204,6 +222,8 @@ class NodePluginRuntimePort:
         BoundedVolumeManager(base_root, platform_family()).restore_all()
         self._plugin_id = owner
         self._websocket = websocket
+        self._output_batch_grants = {}
+        self._output_gap_grants = {}
         self._config_getter = config_getter
         self._permissions = frozenset(str(item) for item in permissions)
         self._capabilities = frozenset(validate_runtime_capabilities(
@@ -1301,14 +1321,24 @@ class NodePluginRuntimePort:
             if owns_session:
                 await session.close()
 
-    def _guarded_input_quota(self, size: int) -> None:
+    def _input_quota_decision(self, size: int) -> dict[str, object]:
+        """计算输入写入准入，只在有限逻辑配额时统计独立缓存。"""
         from node_agent.services.system_storage.data_root import QuotaGuard
-        runtime = (self._config_getter() or {}).get("plugin_runtime") or {}
-        guard = QuotaGuard(root=self._root.parent,
-                           quota_bytes=int(runtime.get("node_quota_gb") or 0) * 1024 ** 3,
-                           min_free_percent=int(runtime.get("min_free_percent") or 0))
-        total = size + (_cache.managed_bytes(self._cache_policy) if self._cache_policy else 0)
-        if not guard.check(total).get("allowed") or shutil.disk_usage(self._root.parent).free < size:
+
+        runtime = (self._config_getter() or {}).get("plugin_runtime") if self._config_getter else None
+        if not isinstance(runtime, dict):
+            runtime = {}
+        guard = QuotaGuard(
+            root=self._root.parent,
+            quota_bytes=int(runtime.get("node_quota_gb") or 0) * 1024 ** 3,
+            min_free_percent=int(runtime.get("min_free_percent") or 0),
+        )
+        dedicated = _cache.managed_bytes(self._cache_policy) if guard.has_quota and self._cache_policy else 0
+        return guard.check_admission(size, dedicated_bytes=dedicated)
+
+    def _guarded_input_quota(self, size: int) -> None:
+        """受保护输入仍按实际物理空间和配置配额校验。"""
+        if not self._input_quota_decision(size).get("allowed"):
             raise SecurityError("guarded input storage quota exceeded")
 
     def _check_guarded_attempt(self, job, handle, generation, *, bind=False):
@@ -1381,18 +1411,18 @@ class NodePluginRuntimePort:
         # 批量下载同样跨越多个 await：租约覆盖整批，切根等待它完成。
         # 租约获取的有限时等待在线程内执行，避免阻塞宿主事件循环。
         lease = self._write_lease()
-        await asyncio.to_thread(lease.acquire)
-        self._holding_lease = True
         try:
+            await _complete_storage_io(lease.acquire)
             self._write_notified()
             # 与 download 同因：共享租约挡不住 GC 的单目录回收。
             with self._resource_write_guard("workload", workload_id):
                 if legacy or not guarded:
-                    await self._check_storage_quota(legacy)
+                    await _complete_storage_io(lambda: self._check_storage_quota(legacy))
                     await download_workload_files(target, legacy, config_getter=self._config_getter)
                 if guarded:
-                    await asyncio.to_thread(self._promote_guarded_inputs, workload_id, target,
-                                            guarded, guarded_context)
+                    await _complete_storage_io(
+                        lambda: self._promote_guarded_inputs(workload_id, target, guarded, guarded_context)
+                    )
                 for entry in files or []:
                     if isinstance(entry, dict) and entry.get("path") and entry.get("sha256"):
                         self._artifact_ledger.record_file(
@@ -1401,18 +1431,14 @@ class NodePluginRuntimePort:
                             source="download",
                         )
         finally:
-            self._holding_lease = False
             lease.release()
 
-    async def _check_storage_quota(self, files: list) -> None:
+    def _check_storage_quota(self, files: list) -> None:
         """下载前按声明体积校验节点存储配额。
 
         不做这层检查时，配额只是界面上的一个数字：数据照样写满磁盘，等到
         写失败才发现，而节点常因此连带失联。
         """
-        runtime_config = (self._config_getter() or {}).get("plugin_runtime") if self._config_getter else None
-        if not isinstance(runtime_config, dict):
-            return
         total = 0
         for entry in files or []:
             if isinstance(entry, dict):
@@ -1421,18 +1447,7 @@ class NodePluginRuntimePort:
                     total += size
         if total <= 0:
             return
-        from node_agent.services.system_storage.data_root import QuotaGuard
-
-        guard = QuotaGuard(
-            root=self._root.parent,
-            quota_bytes=int(runtime_config.get("node_quota_gb") or 0) * 1024 ** 3,
-            min_free_percent=int(runtime_config.get("min_free_percent") or 0),
-        )
-        if self._cache_policy:
-            total_with_cache = total + _cache.managed_bytes(self._cache_policy)
-        else:
-            total_with_cache = total
-        decision = guard.check(total_with_cache)
+        decision = self._input_quota_decision(total)
         if not decision.get("allowed"):
             raise SecurityError(
                 f"节点存储配额不足（{decision.get('reason')}），已拒绝下载 {total} 字节"
@@ -3462,7 +3477,30 @@ class NodePluginRuntimePort:
         finally:
             os.close(fd)
 
-    def bind_output_envelope(self, workload_id, handle, public_key):
+    def _output_batch_allowed(self, workload_id, handle):
+        spec = get_all_actions().get(f"plugin:{self._plugin_id}:output_batch")
+        session = getattr(self._websocket, "output_batch_session", None)
+        return bool(session and self._output_batch_grants.get((workload_id, handle)) == session
+                    and spec and spec.owner_plugin_id == self._plugin_id and spec.critical
+                    and spec.direction == "node_to_panel" and spec.protocol_version == 8)
+
+    def supports_output_gaps(self) -> bool:
+        return "runtime.process" in self._permissions and "process.reliable_output" in self._capabilities
+
+    def _output_gap_allowed(self, workload_id, handle):
+        return bool(self.supports_output_gaps()
+                    and self._output_batch_allowed(workload_id,handle)
+                    and self._output_gap_grants.get((workload_id,handle)) ==
+                        getattr(self._websocket,"output_batch_session",None))
+
+    def bind_output_envelope(self, workload_id, handle, public_key, *, batch_protocol=0,gap_protocol=0):
+        if (type(gap_protocol) is not int or gap_protocol not in (0,1)
+                or gap_protocol and (batch_protocol != 1 or not self.supports_output_gaps())):
+            raise SecurityError("invalid reliable output gap protocol")
+        if type(batch_protocol) is not int or batch_protocol not in (0, 1):
+            raise SecurityError("invalid reliable output batch protocol")
+        session = getattr(self._websocket, "output_batch_session", None)
+        grant = (workload_id, handle)
         if "process.reliable_output" in self._capabilities:
             self._require("runtime.process")
         elif "docker.logs.follow" in self._capabilities:
@@ -3473,11 +3511,17 @@ class NodePluginRuntimePort:
         with self._write_lease():
             self._write_allowed()
             path=self._output_key_path(workload_id,handle,create=True)
+            self._output_batch_grants.pop(grant, None)
+            self._output_gap_grants.pop(grant,None)
             # Public-only bindings are bounded and permanently associated with one
             # execution handle. Never overwrite on retry or key rotation.
             if path.exists():
                 if self._read_output_envelope_key(workload_id,handle)!=public_key:
                     raise SecurityError("reliable output public key changed")
+                if batch_protocol == 1 and session:
+                    self._output_batch_grants[grant] = session
+                    if gap_protocol:
+                        self._output_gap_grants[grant] = session
                 return
             from itertools import islice
             if len(tuple(islice(path.parent.iterdir(),33)))>=32:
@@ -3489,6 +3533,10 @@ class NodePluginRuntimePort:
             except FileExistsError:
                 if self._read_output_envelope_key(workload_id,handle)!=public_key:
                     raise SecurityError("reliable output public key changed")
+                if batch_protocol == 1 and session:
+                    self._output_batch_grants[grant] = session
+                    if gap_protocol:
+                        self._output_gap_grants[grant] = session
                 return
             try:
                 if os.write(fd,payload)!=len(payload):
@@ -3501,6 +3549,30 @@ class NodePluginRuntimePort:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
+            if batch_protocol == 1 and session:
+                self._output_batch_grants[grant] = session
+                if gap_protocol:
+                    self._output_gap_grants[grant] = session
+
+    def bind_existing_output_gap(self, workload_id, handle, public_key, conn_epoch):
+        self._require("runtime.process")
+        self._require_capability("process.reliable_output")
+        if not self.supports_output_gaps() or type(conn_epoch) is not str:
+            raise SecurityError("invalid reliable output gap probe identity")
+        with self._write_lease():
+            self._write_allowed()
+            session = getattr(self._websocket,"output_batch_session",None)
+            epoch = getattr(self._websocket,"output_conn_epoch",None)
+            if not session or not epoch or conn_epoch != epoch:
+                raise SecurityError("reliable output gap probe session changed")
+            if self._read_output_envelope_key(workload_id,handle) != validate_public_key(public_key):
+                raise SecurityError("reliable output gap probe public key mismatch")
+            spec = get_all_actions().get(f"plugin:{self._plugin_id}:output_batch")
+            if not (spec and spec.owner_plugin_id == self._plugin_id and spec.critical and
+                    spec.direction == "node_to_panel" and spec.protocol_version == 8):
+                return
+            self._output_batch_grants[(workload_id,handle)] = session
+            self._output_gap_grants[(workload_id,handle)] = session
 
     def _release_unused_output_envelope(self, workload_id,handle):
         identity=Execution(self._plugin_id,workload_id,handle)
@@ -3513,6 +3585,8 @@ class NodePluginRuntimePort:
             path=self._output_key_path(workload_id,handle)
             self._read_output_envelope_key(workload_id,handle)
             path.unlink()
+            self._output_batch_grants.pop((workload_id, handle), None)
+            self._output_gap_grants.pop((workload_id,handle),None)
 
     def _release_output_envelope(self, workload_id, handle):
         # Only a durable final receipt allows release of the public binding.
@@ -3524,6 +3598,28 @@ class NodePluginRuntimePort:
             path=self._output_key_path(workload_id,handle)
             self._read_output_envelope_key(workload_id,handle)
             path.unlink(missing_ok=True)
+            self._output_batch_grants.pop((workload_id, handle), None)
+            self._output_gap_grants.pop((workload_id,handle),None)
+
+    async def _emit_reliable_batch(self, action, frames):
+        identity = (frames[0]["job_id"], frames[0]["request_id"])
+        if not self._output_batch_allowed(*identity):
+            raise SecurityError("reliable output batch not negotiated")
+        key = await asyncio.to_thread(self._read_output_envelope_key, *identity)
+        extended = any("record_type" in f or "prefix_length" in f for f in frames)
+        if extended and (not self._output_gap_allowed(*identity) or
+                         any(f.get("record_type") == "gap" for f in frames) and len(frames) != 1):
+            raise SecurityError("reliable output gap not negotiated")
+        node = self._output_node_uuid()
+        def seal():
+            return [seal_output(node, action, frame, key, allow_gap=extended) for frame in frames]
+        envelopes = await asyncio.to_thread(seal)
+        if not self._output_batch_allowed(*identity) or extended and not self._output_gap_allowed(*identity):
+            raise SecurityError("reliable output batch session changed")
+        await self._websocket.websocket_send_json({
+            "action": action.removesuffix(":output_frame") + ":output_batch",
+            "data": {"frames": envelopes},
+        })
 
     async def _emit_reliable_output(self, action: str, payload: dict[str, object]) -> None:
         key = await asyncio.to_thread(self._read_output_envelope_key,payload["job_id"],payload["request_id"])
@@ -3559,7 +3655,8 @@ class NodePluginRuntimePort:
             raise SecurityError("reliable output already owns this execution")
         output = await ReliableProcessOutput.open(
             self._host_state_dir, Execution(self._plugin_id, workload_id, handle),
-            outbound_action=action, emit=self._emit_reliable_output, write_gate=self._write_allowed,
+            outbound_action=action, emit=self._emit_reliable_output, emit_batch=self._emit_reliable_batch, batch_allowed=self._output_batch_allowed,
+            gap_allowed=self._output_gap_allowed,capture_gap_enabled=self._output_gap_allowed(workload_id,handle),write_gate=self._write_allowed,
             write_lease=self._write_lease,
         )
         if output.status()["capture_closed"] or output.capture_checkpoint()[0] != 0:
@@ -3637,7 +3734,7 @@ class NodePluginRuntimePort:
                 async def make_spool(binding, directory, context, action):
                     return await ReliableProcessOutput.open(
                         self._host_state_dir, Execution(self._plugin_id, binding.job_id, binding.exec_handle_id),
-                        outbound_action=action, emit=self._emit_reliable_output,
+                        outbound_action=action, emit=self._emit_reliable_output, emit_batch=self._emit_reliable_batch, batch_allowed=self._output_batch_allowed,
                         write_gate=self._write_allowed, write_lease=self._write_lease,
                     )
                 self._docker_log_follow = DockerLogFollowManager(
@@ -3728,7 +3825,7 @@ class NodePluginRuntimePort:
                             continue
                         await asyncio.to_thread(self._read_output_envelope_key,*key)
                         output=await ReliableProcessOutput.open(self._host_state_dir,identity,outbound_action=action,
-                            emit=self._emit_reliable_output,write_gate=self._write_allowed,write_lease=self._write_lease,
+                            emit=self._emit_reliable_output, emit_batch=self._emit_reliable_batch, batch_allowed=self._output_batch_allowed,gap_allowed=self._output_gap_allowed,write_gate=self._write_allowed,write_lease=self._write_lease,
                             start_delivery=False)
                         if not current and not output.status()["capture_closed"]:
                             # Unknown old capture has no final proof; retain private
@@ -3816,12 +3913,14 @@ class NodePluginRuntimePort:
         async def forward(stream, reader):
             pending = b""
             buffered = bytearray()
+            observed = []
+            pending_observed = []
             loop = asyncio.get_running_loop()
             flush_deadline = 0.0
             last_flush: float | None = None
 
             async def flush_buffered() -> None:
-                nonlocal pending, flush_deadline, last_flush
+                nonlocal pending, pending_observed, flush_deadline, last_flush
                 if not buffered:
                     return
                 raw = bytes(buffered)
@@ -3830,8 +3929,26 @@ class NodePluginRuntimePort:
                 chunk, tail = split_utf8_tail(raw)
                 pending = tail
                 if chunk:
-                    await output.append(stream, chunk)
+                    if output.capture_gap_enabled:
+                        consumed = len(chunk)
+                        used = []
+                        remaining = []
+                        for size,stamp in observed:
+                            take = min(size,consumed)
+                            if take:
+                                used.append(stamp)
+                                consumed -= take
+                            if size > take:
+                                remaining.append((size-take,stamp))
+                        pending_observed = remaining
+                        observed.clear()
+                        await output.append_observed(stream,chunk,min(used),max(used))
+                    else:
+                        await output.append(stream, chunk)
                     last_flush = loop.time()
+                elif output.capture_gap_enabled:
+                    pending_observed = list(observed)
+                    observed.clear()
 
             while True:
                 max_read = _OUTPUT_CHUNK_BYTES - len(pending) - len(buffered)
@@ -3855,15 +3972,23 @@ class NodePluginRuntimePort:
                 if not buffered:
                     if pending:
                         buffered.extend(pending)
+                        observed.extend(pending_observed)
+                        pending_observed.clear()
                         pending = b""
                     now = loop.time()
                     flush_deadline = now + coalesce_window(last_flush, now)
                 buffered.extend(chunk)
+                if output.capture_gap_enabled:
+                    observed.append((len(chunk),int(time.time()*1000)))
                 if len(buffered) >= _OUTPUT_CHUNK_BYTES:
                     await flush_buffered()
             await flush_buffered()
             if pending:
-                await output.append(stream, pending)
+                if output.capture_gap_enabled:
+                    timestamps=[stamp for _,stamp in pending_observed]
+                    await output.append_observed(stream,pending,min(timestamps),max(timestamps))
+                else:
+                    await output.append(stream, pending)
 
         tasks = [asyncio.create_task(forward(name, reader)) for name, reader in (
             ("stdout", process.stdout), ("stderr", process.stderr),
@@ -3941,12 +4066,12 @@ class NodePluginRuntimePort:
                 if native:
                     await asyncio.to_thread(self._system_users.terminate_job_processes, workload_id, owner_plugin_id=self._plugin_id)
             except SpoolFull:
-                # Authenticated ACK backpressure already expired. Never keep a
-                # managed workload running with unprotected output.
+                # A negotiated gap is handled while the pipes are still being
+                # drained. Reaching here means even reliable capture failed.
                 capture_incomplete = True
                 capture_failed = True
                 logging.getLogger(__name__).warning(
-                    "reliable output spool capacity exhausted; stopping workload=%s pid=%s",
+                    "reliable output spool unavailable; stopping workload=%s pid=%s",
                     workload_id, tracked_pid,
                 )
                 if systemd_unit:

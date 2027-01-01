@@ -45,6 +45,41 @@ from utils.security import SecurityError
 
 REGISTRY = RpcModuleRegistry("system_operations")
 
+def _managed_origin(ctx: RpcNodeContext) -> str:
+    """只有节点本地登记的 HTTPS 面板可接收仓库凭证。"""
+    cfg=ctx.config_getter() or {}; server=cfg.get("server",{})
+    if not isinstance(server,dict):raise ValueError("未登记受管软件源")
+    origin=server.get("os_repo_origin","")
+    if not isinstance(origin,str) or not origin:raise ValueError("未登记受管软件源")
+    return origin.rstrip("/")
+
+@REGISTRY.rpc_method(SystemOperationServiceStub,"ApplyManagedRepo",critical=True,safe_flag="system_maintenance",timeout_seconds=30.0,executor_pool="maintenance_preflight")
+async def apply_managed_repo(stream: Any) -> None:
+    from node_agent.services.managed_repos import Manager
+    req=await stream.recv_message();ctx=get_rpc_context()
+    def apply():
+        profile=detect_system_profile()
+        if not profile.elevated or profile.package_manager not in (("apt-get",) if req.sources.format=="apt" else ("dnf","dnf5","yum")):
+            raise ValueError("节点不支持该仓库格式")
+        return Manager().apply(req.sources,_managed_origin(ctx),req.request_id,int(req.revision))
+    result=await ctx.executor_manager.run_blocking("maintenance_preflight",apply)
+    await stream.send_message(system_operation_pb2.ManagedRepoState(**result))
+
+@REGISTRY.rpc_method(SystemOperationServiceStub,"RestoreManagedRepo",critical=True,safe_flag="system_maintenance",timeout_seconds=30.0,executor_pool="maintenance_preflight")
+async def restore_managed_repo(stream: Any) -> None:
+    from node_agent.services.managed_repos import Manager
+    req=await stream.recv_message();ctx=get_rpc_context()
+    uuid.UUID(req.request_id)
+    result=await ctx.executor_manager.run_blocking("maintenance_preflight",lambda:Manager().restore(req.snapshot_id))
+    await stream.send_message(system_operation_pb2.ManagedRepoState(**result))
+
+@REGISTRY.rpc_method(SystemOperationServiceStub,"GetManagedRepoState",critical=True,safe_flag="system_maintenance",timeout_seconds=10.0,executor_pool="maintenance_preflight")
+async def get_managed_repo_state(stream: Any) -> None:
+    from node_agent.services.managed_repos import Manager
+    await stream.recv_message();ctx=get_rpc_context()
+    result=await ctx.executor_manager.run_blocking("maintenance_preflight",lambda:Manager().status())
+    await stream.send_message(system_operation_pb2.ManagedRepoState(**result))
+
 MAINTENANCE_CANCEL_TOMBSTONE_LIMIT = 1024
 MAINTENANCE_CANCEL_TOMBSTONE_TTL_SECONDS = 4 * 3600
 
@@ -228,7 +263,7 @@ async def execute_power_operation(stream: Any) -> None:
     )
 
 
-async def _execute_maintenance_bg(ctx: RpcNodeContext, parsed: Any, profile: Any) -> None:
+async def _execute_maintenance_bg(ctx: RpcNodeContext, parsed: Any, profile: Any, repo_config=None) -> None:
     cancelled = _cancelled_map()
     if parsed.request_id in cancelled:
         await _emit_maintenance_result(
@@ -263,6 +298,7 @@ async def _execute_maintenance_bg(ctx: RpcNodeContext, parsed: Any, profile: Any
             update_ids=parsed.update_ids,
             timeout_seconds=parsed.timeout_seconds,
             progress=report,
+            **({"repo_config":repo_config} if repo_config else {}),
         )
     except MaintenanceExecutionError as exc:
         if parsed.request_id in cancelled:
@@ -321,6 +357,24 @@ async def execute_maintenance(stream: Any) -> None:
         return
 
     profile = detect_system_profile()
+    repo_config=None
+    if req.HasField("ephemeral_repo"):
+        from dataclasses import replace
+        from urllib.parse import urlsplit
+        from node_agent.services.managed_repos import validate
+        bundle=req.ephemeral_repo
+        try:
+            origin=_managed_origin(ctx)
+            validate(bundle,origin)
+            if not bundle.password.startswith("task_") or profile.package_manager not in (("apt-get",) if bundle.format=="apt" else ("dnf","dnf5","yum")):
+                raise ValueError
+            endpoint=urlsplit(origin)
+            profile=replace(profile,repository_configuration_verified=True,
+                repository_endpoints=(f"{endpoint.hostname}:{endpoint.port or 443}",))
+            repo_config=(bundle,origin)
+        except (ValueError,TypeError):
+            await stream.send_message(Ack(ok=False,code="REPOSITORY_CONFIG_INVALID",message="受管软件源配置无效"))
+            return
     try:
         preflight = await asyncio.wait_for(
             ctx.executor_manager.run_blocking(
@@ -361,7 +415,7 @@ async def execute_maintenance(stream: Any) -> None:
             )
         )
     )
-    task = asyncio.create_task(_execute_maintenance_bg(ctx, parsed, profile))
+    task = asyncio.create_task(_execute_maintenance_bg(ctx, parsed, profile, repo_config) if repo_config else _execute_maintenance_bg(ctx, parsed, profile))
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     await stream.send_message(ack_ok("maintenance accepted", code="ACCEPTED"))

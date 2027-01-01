@@ -29,7 +29,7 @@ class PowerOperationResponse(_message.Message):
     def __init__(self, request_id: _Optional[str] = ..., status: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ...) -> None: ...
 
 class ExecuteMaintenanceRequest(_message.Message):
-    __slots__ = ("request_id", "operation", "packages", "update_ids", "query", "package_kind", "timeout_seconds")
+    __slots__ = ("request_id", "operation", "packages", "update_ids", "query", "package_kind", "timeout_seconds", "ephemeral_repo")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     OPERATION_FIELD_NUMBER: _ClassVar[int]
     PACKAGES_FIELD_NUMBER: _ClassVar[int]
@@ -37,6 +37,7 @@ class ExecuteMaintenanceRequest(_message.Message):
     QUERY_FIELD_NUMBER: _ClassVar[int]
     PACKAGE_KIND_FIELD_NUMBER: _ClassVar[int]
     TIMEOUT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    EPHEMERAL_REPO_FIELD_NUMBER: _ClassVar[int]
     request_id: str
     operation: str
     packages: _containers.RepeatedScalarFieldContainer[str]
@@ -44,7 +45,87 @@ class ExecuteMaintenanceRequest(_message.Message):
     query: str
     package_kind: str
     timeout_seconds: int
-    def __init__(self, request_id: _Optional[str] = ..., operation: _Optional[str] = ..., packages: _Optional[_Iterable[str]] = ..., update_ids: _Optional[_Iterable[str]] = ..., query: _Optional[str] = ..., package_kind: _Optional[str] = ..., timeout_seconds: _Optional[int] = ...) -> None: ...
+    ephemeral_repo: ManagedRepoBundle
+    def __init__(self, request_id: _Optional[str] = ..., operation: _Optional[str] = ..., packages: _Optional[_Iterable[str]] = ..., update_ids: _Optional[_Iterable[str]] = ..., query: _Optional[str] = ..., package_kind: _Optional[str] = ..., timeout_seconds: _Optional[int] = ..., ephemeral_repo: _Optional[_Union[ManagedRepoBundle, _Mapping]] = ...) -> None: ...
+
+class ManagedRepoEntry(_message.Message):
+    __slots__ = ("slug", "suites", "components", "public_key", "releasever", "basearch", "package_signature_required", "apk_paths", "apk_public_keys", "apk_os")
+    class ApkPublicKeysEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    SLUG_FIELD_NUMBER: _ClassVar[int]
+    SUITES_FIELD_NUMBER: _ClassVar[int]
+    COMPONENTS_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    RELEASEVER_FIELD_NUMBER: _ClassVar[int]
+    BASEARCH_FIELD_NUMBER: _ClassVar[int]
+    PACKAGE_SIGNATURE_REQUIRED_FIELD_NUMBER: _ClassVar[int]
+    APK_PATHS_FIELD_NUMBER: _ClassVar[int]
+    APK_PUBLIC_KEYS_FIELD_NUMBER: _ClassVar[int]
+    APK_OS_FIELD_NUMBER: _ClassVar[int]
+    slug: str
+    suites: _containers.RepeatedScalarFieldContainer[str]
+    components: _containers.RepeatedScalarFieldContainer[str]
+    public_key: str
+    releasever: str
+    basearch: str
+    package_signature_required: bool
+    apk_paths: _containers.RepeatedScalarFieldContainer[str]
+    apk_public_keys: _containers.ScalarMap[str, str]
+    apk_os: str
+    def __init__(self, slug: _Optional[str] = ..., suites: _Optional[_Iterable[str]] = ..., components: _Optional[_Iterable[str]] = ..., public_key: _Optional[str] = ..., releasever: _Optional[str] = ..., basearch: _Optional[str] = ..., package_signature_required: _Optional[bool] = ..., apk_paths: _Optional[_Iterable[str]] = ..., apk_public_keys: _Optional[_Mapping[str, str]] = ..., apk_os: _Optional[str] = ...) -> None: ...
+
+class ManagedRepoBundle(_message.Message):
+    __slots__ = ("origin", "format", "username", "password", "entries", "arch")
+    ORIGIN_FIELD_NUMBER: _ClassVar[int]
+    FORMAT_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    PASSWORD_FIELD_NUMBER: _ClassVar[int]
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    ARCH_FIELD_NUMBER: _ClassVar[int]
+    origin: str
+    format: str
+    username: str
+    password: str
+    entries: _containers.RepeatedCompositeFieldContainer[ManagedRepoEntry]
+    arch: str
+    def __init__(self, origin: _Optional[str] = ..., format: _Optional[str] = ..., username: _Optional[str] = ..., password: _Optional[str] = ..., entries: _Optional[_Iterable[_Union[ManagedRepoEntry, _Mapping]]] = ..., arch: _Optional[str] = ...) -> None: ...
+
+class ApplyManagedRepoRequest(_message.Message):
+    __slots__ = ("request_id", "revision", "sources")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    SOURCES_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    revision: int
+    sources: ManagedRepoBundle
+    def __init__(self, request_id: _Optional[str] = ..., revision: _Optional[int] = ..., sources: _Optional[_Union[ManagedRepoBundle, _Mapping]] = ...) -> None: ...
+
+class RestoreManagedRepoRequest(_message.Message):
+    __slots__ = ("request_id", "snapshot_id")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    snapshot_id: str
+    def __init__(self, request_id: _Optional[str] = ..., snapshot_id: _Optional[str] = ...) -> None: ...
+
+class GetManagedRepoStateRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ManagedRepoState(_message.Message):
+    __slots__ = ("state", "snapshot_id", "revision")
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    state: str
+    snapshot_id: str
+    revision: int
+    def __init__(self, state: _Optional[str] = ..., snapshot_id: _Optional[str] = ..., revision: _Optional[int] = ...) -> None: ...
 
 class CancelMaintenanceRequest(_message.Message):
     __slots__ = ("request_id",)

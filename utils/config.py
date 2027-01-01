@@ -137,6 +137,8 @@ client_token = ""
 require_mtls = false
 # 私有 CA、节点客户端证书和私钥路径；留空时使用系统 CA 且不发送客户端证书
 panel_tls_ca_file = ""
+# 受管 APT/YUM 源须显式登记面板 HTTPS origin；留空不接管。
+os_repo_origin = ""
 tls_ca_file = ""
 tls_client_cert_file = ""
 tls_client_key_file = ""

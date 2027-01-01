@@ -38,6 +38,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 import grpclib.client
 import grpclib.server
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
 import psutil
 
 from node_agent.gen.tenon_proto.tenon.common.v1 import common_pb2
@@ -76,12 +78,14 @@ from utils.node import (
     get_disk_list,
     get_network_io_counters,
 )
-from utils.security import coerce_int, safe_data_dir
+from utils.security import coerce_int, data_root, safe_data_dir
 
-PROTOCOL_VERSION = 30
+PROTOCOL_VERSION = 32
 REVERSE_TUNNEL_PREFACE_PREFIX = "TENON-REV-H2"
 
 _DEFAULT_CAPABILITIES: tuple[str, ...] = (
+    "reliable_output_batch_v1",
+    "reliable_output_gap_v1",
     "pip_proxy_v1",
     "system_operation",
     "system_maintenance",
@@ -558,25 +562,44 @@ def _cached_static_mig_inventory(node_uuid: str) -> dict[str, Any]:
     return normalized
 
 
-def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInventoryRequest:
-    info = platform.uname()
-    disks_pb = []
-    for p in psutil.disk_partitions():
-        try:
-            usage = psutil.disk_usage(p.mountpoint)
-            disks_pb.append(
-                common_pb2.DiskPartition(
-                    device=str(p.device),
-                    mount_point=str(p.mountpoint),
-                    fs_type=str(p.fstype),
-                    total=int(usage.total),
-                    used=int(usage.used),
-                    free=int(usage.free),
-                )
-            )
-        except OSError:
-            continue
+_VIRTUAL_FS_TYPES = frozenset("tmpfs devtmpfs overlay squashfs proc sysfs cgroup cgroup2 ramfs autofs mqueue tracefs debugfs securityfs pstore hugetlbfs fuse.lxcfs nsfs efivarfs nfs nfs4 cifs".split())
 
+
+def aggregate_physical_storage(disks, preferred_path="") -> tuple[int, int]:
+    if preferred_path:
+        try:
+            usage = psutil.disk_usage(preferred_path)
+            return usage.total, usage.free
+        except OSError:
+            pass
+    seen = set()
+    total = free = 0
+    for disk in disks:
+        if not disk.device or disk.device in seen or disk.device.startswith("/dev/loop") or disk.fs_type.lower() in _VIRTUAL_FS_TYPES:
+            continue
+        seen.add(disk.device)
+        total += disk.total
+        free += disk.free
+    return total, free
+
+
+def _inventory_storage():
+    disks = _collect_disk_partitions_sync()
+    path = data_root()
+    return disks, aggregate_physical_storage(disks, str(path) if path.is_dir() else "")
+
+
+def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInventoryRequest:
+    from node_agent.services.inventory import _cpu_model
+
+    info = platform.uname()
+    future = _TELEMETRY_DISK_EXECUTOR.submit(_inventory_storage)
+    try:
+        disks_pb, (total, free) = future.result(timeout=_TELEMETRY_DISK_TIMEOUT_SECONDS)
+    except TimeoutError:
+        future.cancel()
+        disks_pb = list(_TELEMETRY_LAST_DISK_PARTITIONS)
+        total, free = aggregate_physical_storage(disks_pb)
     profile_data = _cached_system_profile_data()
     sys_profile = common_pb2.SystemProfile(
         os_family=str(profile_data.get("os_family") or ""),
@@ -586,6 +609,7 @@ def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInvento
         architecture=str(profile_data.get("architecture") or ""),
         system_role=str(profile_data.get("system_role") or ""),
         linux_id=str(profile_data.get("linux_id") or ""),
+        openwrt_target=str(profile_data.get("openwrt_target") or ""),openwrt_arch=str(profile_data.get("openwrt_arch") or ""),kernel_vermagic=str(profile_data.get("kernel_vermagic") or ""),
         id_like=str(profile_data.get("id_like") or ""),
         version_id=str(profile_data.get("version_id") or ""),
         version_codename=str(profile_data.get("version_codename") or ""),
@@ -609,9 +633,12 @@ def _collect_node_inventory_proto(node_uuid: str) -> lifecycle_pb2.ReportInvento
             architecture=str(info.machine or ""),
             processor=int(psutil.cpu_count(logical=True) or 1),
             core=int(psutil.cpu_count(logical=False) or 1),
+            model=_cpu_model()[:160],
         ),
         memory_total=int(psutil.virtual_memory().total),
         disks=disks_pb,
+        storage_total_bytes=total,
+        storage_free_bytes=free,
         system_profile=sys_profile,
     )
     mig_raw = _cached_static_mig_inventory(node_uuid)
@@ -640,6 +667,8 @@ def _collect_disk_partitions_sync() -> list[common_pb2.DiskPartition]:
     except (OSError, psutil.Error):
         return disks_pb
     for partition in partitions:
+        if str(partition.fstype).lower() in {"nfs", "nfs4", "cifs", "autofs"}:
+            continue
         try:
             usage = psutil.disk_usage(partition.mountpoint)
             disks_pb.append(
@@ -1033,6 +1062,7 @@ class NodeGrpcTunnelClient:
             if not conn_epoch:
                 conn_epoch = str(hs_resp.code or f"epoch-{int(time.time() * 1000)}")
 
+            self._outbound.set_output_batch_session(secrets.token_hex(16),conn_epoch=conn_epoch)
             await apply_init_config(ctx, hs_resp.init_config)
             await report_upgrade_outcome(ctx)
             await recover_system_management_rollbacks(ctx)
@@ -1078,6 +1108,7 @@ class NodeGrpcTunnelClient:
                 if exc is not None:
                     raise exc
         finally:
+            self._outbound.set_output_batch_session(None)
             for t in tasks:
                 if not t.done():
                     t.cancel()
@@ -1114,6 +1145,9 @@ class NodeGrpcTunnelClient:
     async def _inventory_loop(
         self, stub: NodeLifecycleServiceStub, node_uuid: str
     ) -> None:
+        # A newly established uplink must report inventory for its own generation,
+        # even when the physical inventory is unchanged since the previous session.
+        self._last_inventory_hash = ""
         while not self._closing:
             req = await asyncio.to_thread(_collect_node_inventory_proto, node_uuid)
             digest = hashlib.sha256(req.SerializeToString(deterministic=True)).hexdigest()
@@ -1126,25 +1160,36 @@ class NodeGrpcTunnelClient:
         self, stub: NodeTelemetryServiceStub, node_uuid: str
     ) -> None:
         seq = 0
-        async with stub.PushTelemetry.open() as stream:
-            while not self._closing:
-                started = time.monotonic()
-                seq += 1
-                per_proc_samples = (
-                    await self._services.per_proc_gpu.drain_samples()
-                    if self._services is not None and self._services.per_proc_gpu is not None
-                    else []
-                )
-                batch = await _collect_telemetry_batch_proto(node_uuid, seq, per_proc_samples)
-                await stream.send_message(batch)
-                elapsed = time.monotonic() - started
-                await asyncio.sleep(self._telemetry_interval - elapsed % self._telemetry_interval)
-            await stream.end()
-            await stream.recv_message()
+        while not self._closing:
+            try:
+                async with stub.PushTelemetry.open() as stream:
+                    while not self._closing:
+                        started = time.monotonic()
+                        seq += 1
+                        per_proc_samples = (
+                            await self._services.per_proc_gpu.drain_samples()
+                            if self._services is not None and self._services.per_proc_gpu is not None
+                            else []
+                        )
+                        batch = await _collect_telemetry_batch_proto(node_uuid, seq, per_proc_samples)
+                        await stream.send_message(batch)
+                        elapsed = time.monotonic() - started
+                        await asyncio.sleep(self._telemetry_interval - elapsed % self._telemetry_interval)
+                    await stream.end()
+                    await stream.recv_message()
+            except GRPCError as exc:
+                if exc.status != Status.RESOURCE_EXHAUSTED or exc.message != "telemetry buffer full":
+                    raise
+                # Keep heartbeats and reverse tunnel alive. No per-batch ACK is
+                # available on a failed stream, so do not replay ambiguous history.
+                if not self._closing:
+                    await asyncio.sleep(max(1, min(self._telemetry_interval, 5)))
 
     async def _event_loop(self, stub: NodeAsyncEventServiceStub) -> None:
         while not self._closing:
             ev = await self._outbound.queue.get()
+            if not self._outbound.accept_output_batch_event(ev):
+                continue
             token = self._node_token()
             metadata = {}
             if token:

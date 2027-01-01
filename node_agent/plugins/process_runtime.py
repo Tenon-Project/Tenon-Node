@@ -358,12 +358,30 @@ class PluginWorkerSupervisor:
                     register_mode=getattr(self._runtime_port,"record_workload_output_request",None)
                     if callable(register_mode):
                         register_mode(job,payload["attempt_id"],payload["attempt_generation"],payload.get("reliable_output") is True)
+        gap_epoch = payload.pop("output_gap_conn_epoch",None)
+        gap_protocol = payload.pop("output_gap_protocol", 0)
+        if type(gap_protocol) is not int or gap_protocol not in (0,1):
+            raise SecurityError("invalid reliable output gap protocol")
+        batch_protocol = payload.pop("output_batch_protocol", 0)
+        if type(batch_protocol) is not int or batch_protocol not in (0, 1):
+            raise SecurityError("invalid reliable output batch protocol")
         if "output_envelope_key" not in payload:
+            if batch_protocol or gap_protocol or gap_epoch is not None:
+                raise SecurityError("unbound reliable output batch protocol")
             return
         spec=get_all_actions().get(action)
         if (not spec or not spec.critical or spec.direction!="panel_to_node"
-                or spec.owner_plugin_id!=self._plugin_id or short not in ("launch","follow") or self._retiring):
+                or spec.owner_plugin_id!=self._plugin_id or short not in ("launch","follow","probe") or self._retiring):
             raise SecurityError("invalid reliable output envelope registration action")
+        if short == "probe":
+            if (spec.protocol_version != 8 or not self._runtime_port.supports_output_gaps()
+                    or gap_protocol != 1 or batch_protocol != 1 or type(gap_epoch) is not str):
+                raise SecurityError("invalid reliable output gap probe")
+            self._runtime_port.bind_existing_output_gap(job,payload.get("handle_id"),
+                payload.pop("output_envelope_key"),gap_epoch)
+            return
+        if gap_epoch is not None:
+            raise SecurityError("unexpected reliable output gap probe epoch")
         handle=payload.get("request_id")
         if short=="launch":
             if (not self._supports_attempt_cancellation() or payload.get("reliable_output") is not True
@@ -372,7 +390,7 @@ class PluginWorkerSupervisor:
             handle=handle.removesuffix("-launch")
             if payload.get("attempt_id")!=handle:
                 raise SecurityError("reliable output launch attempt mismatch")
-        self._runtime_port.bind_output_envelope(job,handle,payload["output_envelope_key"])
+        self._runtime_port.bind_output_envelope(job,handle,payload["output_envelope_key"], batch_protocol=batch_protocol,gap_protocol=gap_protocol)
 
     def reserve_unload(self) -> None:
         """Refuse replacement while active callbacks or timed-out writes remain."""
@@ -764,7 +782,7 @@ class PluginWorkerSupervisor:
         action = str(outbound.get("action") or "")
         data = outbound.get("data")
         spec = get_all_actions().get(action)
-        if action == f"plugin:{self._plugin_id}:output_frame":
+        if action in {f"plugin:{self._plugin_id}:output_frame", f"plugin:{self._plugin_id}:output_batch"}:
             self._write_host_error(call_id, "reliable output frames are emitted only by the host capture port")
             return
         if (

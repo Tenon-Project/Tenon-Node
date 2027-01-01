@@ -17,6 +17,18 @@ import node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2
 class SystemOperationServiceBase(abc.ABC):
 
     @abc.abstractmethod
+    async def ApplyManagedRepo(self, stream: 'grpclib.server.Stream[node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ApplyManagedRepoRequest, node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def RestoreManagedRepo(self, stream: 'grpclib.server.Stream[node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.RestoreManagedRepoRequest, node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def GetManagedRepoState(self, stream: 'grpclib.server.Stream[node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.GetManagedRepoStateRequest, node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def ExecutePowerOperation(self, stream: 'grpclib.server.Stream[node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.PowerOperationRequest, node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.PowerOperationResponse]') -> None:
         pass
 
@@ -42,6 +54,24 @@ class SystemOperationServiceBase(abc.ABC):
 
     def __mapping__(self) -> typing.Dict[str, grpclib.const.Handler]:
         return {
+            '/tenon.node.v1.SystemOperationService/ApplyManagedRepo': grpclib.const.Handler(
+                self.ApplyManagedRepo,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ApplyManagedRepoRequest,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+            ),
+            '/tenon.node.v1.SystemOperationService/RestoreManagedRepo': grpclib.const.Handler(
+                self.RestoreManagedRepo,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.RestoreManagedRepoRequest,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+            ),
+            '/tenon.node.v1.SystemOperationService/GetManagedRepoState': grpclib.const.Handler(
+                self.GetManagedRepoState,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.GetManagedRepoStateRequest,
+                node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+            ),
             '/tenon.node.v1.SystemOperationService/ExecutePowerOperation': grpclib.const.Handler(
                 self.ExecutePowerOperation,
                 grpclib.const.Cardinality.UNARY_UNARY,
@@ -84,6 +114,24 @@ class SystemOperationServiceBase(abc.ABC):
 class SystemOperationServiceStub:
 
     def __init__(self, channel: grpclib.client.Channel) -> None:
+        self.ApplyManagedRepo = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/tenon.node.v1.SystemOperationService/ApplyManagedRepo',
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ApplyManagedRepoRequest,
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+        )
+        self.RestoreManagedRepo = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/tenon.node.v1.SystemOperationService/RestoreManagedRepo',
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.RestoreManagedRepoRequest,
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+        )
+        self.GetManagedRepoState = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/tenon.node.v1.SystemOperationService/GetManagedRepoState',
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.GetManagedRepoStateRequest,
+            node_agent.gen.tenon_proto.tenon.node.v1.system_operation_pb2.ManagedRepoState,
+        )
         self.ExecutePowerOperation = grpclib.client.UnaryUnaryMethod(
             channel,
             '/tenon.node.v1.SystemOperationService/ExecutePowerOperation',

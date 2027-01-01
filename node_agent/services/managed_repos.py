@@ -63,14 +63,18 @@ def validate(bundle,allowed_origin:str):
     if (not allowed_origin or bundle.origin!=allowed_origin.rstrip("/") or url.scheme!="https" or not url.hostname or
         url.path not in ("","/") or url.query or url.fragment or url.username is not None or not bundle.origin.isascii()
         or any(ord(c)<=32 or c in "\\#?" for c in bundle.origin)):raise ValueError("仓库地址与节点登记地址不一致")
-    if bundle.format not in ("apt","yum") or not 1<=len(bundle.entries)<=32:raise ValueError("仓库类型或数量无效")
+    if bundle.format not in ("apt","yum","apk") or not 1<=len(bundle.entries)<=32:raise ValueError("仓库类型或数量无效")
     _term(bundle.arch)
-    if str(UUID(bundle.username))!=bundle.username or not re.fullmatch(r"(task|node)_[A-Za-z0-9_-]{43}",bundle.password):
+    valid_role={"tenon-session":"task","tenon-node":"node"}.get(bundle.username)
+    if valid_role is None or not re.fullmatch(valid_role+r"_[A-Za-z0-9_-]{43}",bundle.password):
         raise ValueError("仓库凭证格式无效")
     seen=set()
     for entry in bundle.entries:
         if not SLUG.fullmatch(entry.slug) or entry.slug in seen:raise ValueError("仓库标识无效")
         seen.add(entry.slug)
+        if bundle.format=="apk":
+            from .managed_apk import entry_ok
+            entry_ok(entry);continue
         key=entry.public_key.strip()
         if (not key.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----\n") or not key.endswith("-----END PGP PUBLIC KEY BLOCK-----")
             or not key.isascii() or len(key)>512*1024 or "PRIVATE KEY" in key):raise ValueError("仓库缺少公钥")
@@ -85,6 +89,9 @@ def validate(bundle,allowed_origin:str):
 
 def render(bundle,allowed_origin,root:Path,*,private:Path|None=None):
     validate(bundle,allowed_origin)
+    if bundle.format=="apk":
+        from .managed_apk import render as render_apk
+        return render_apk(bundle,root,private)
     out={};apt=bundle.format=="apt";sources=[];auth=[];rpm=[]
     keys=private/"keys" if private else root/("etc/apt/keyrings" if apt else "etc/pki/rpm-gpg")
     ca=str(root/CA_REL); origin=bundle.origin.rstrip("/")
@@ -96,12 +103,14 @@ def render(bundle,allowed_origin,root:Path,*,private:Path|None=None):
             auth.append(f"machine {base} login {bundle.username} password {bundle.password}")
             for suite in e.suites:
                 comps=" ".join(e.components) if suite not in ("/","./") else ""
-                sources.append(f"deb [signed-by={key} arch={bundle.arch}] {base} {suite} {comps}".rstrip())
+                if not private:
+                    sources.append(f"Types: deb\nURIs: {base}\nSuites: {suite}\n"+(f"Components: {comps}\n" if comps else "")+f"Architectures: {bundle.arch}\nSigned-By: {key}\n")
+                else:sources.append(f"deb [signed-by={key} arch={bundle.arch}] {base} {suite} {comps}".rstrip())
         else:
             if e.releasever:base+=e.releasever+"/"+e.basearch+"/"
             rpm.append(f"[tenon-{e.slug}]\nname=Tenon {e.slug}\nbaseurl={base}\nenabled=1\nsslverify=1\nsslcacert={ca}\nrepo_gpgcheck=1\ngpgcheck={int(e.package_signature_required)}\ngpgkey=file://{key}\nusername={bundle.username}\npassword={bundle.password}\n")
     if apt:
-        p=private/"sources.list" if private else root/"etc/apt/sources.list.d/tenon-managed.list"
+        p=private/"sources.list" if private else root/"etc/apt/sources.list.d/tenon-managed.sources"
         a=private/"auth.conf" if private else root/"etc/apt/auth.conf.d/tenon-managed.conf"
         out[p]=(("\n".join(sources)+"\n").encode(),0o644)
         out[a]=(("\n".join(auth)+"\n").encode(),0o600)
@@ -126,9 +135,13 @@ def ephemeral(bundle,allowed_origin:str,request_id:str,*,root=Path("/")):
         if bundle.format=="apt":
             # 单次源切换时不要复用宿主清单、apt-cache 或其他认证目录。
             lists=path/"lists";_dir(lists/"partial",0o700)
+            archives=path/"archives";_dir(archives/"partial",0o700)
             args=("-o",f"Dir::Etc::sourcelist={path/'sources.list'}","-o","Dir::Etc::sourceparts=-","-o",
                   f"Dir::Etc::netrc={path/'auth.conf'}","-o","Dir::Etc::netrcparts=-","-o",f"Dir::State::lists={lists}",
-                  "-o","Dir::Cache::pkgcache=","-o","Dir::Cache::srcpkgcache=","-o",f"Acquire::https::CaInfo={root/CA_REL}")
+                  "-o",f"Dir::Cache::archives={archives}","-o","Dir::Cache::pkgcache=","-o","Dir::Cache::srcpkgcache=","-o",f"Acquire::https::CaInfo={root/CA_REL}")
+        elif bundle.format=="apk":
+            _dir(path/"cache",0o700)
+            args=("--repositories-file",str(path/"repositories"),"--keys-dir",str(path/"keys"),"--cache-dir",str(path/"cache"),"--no-cache")
         else:
             args=(f"--setopt=reposdir={path/'repos.d'}",f"--setopt=cachedir={path/'cache'}",
                 f"--setopt=persistdir={path/'persist'}",f"--setopt=sslcacert={root/CA_REL}")
@@ -140,6 +153,8 @@ def _files(root,fmt):
     if fmt=="apt":
         p=root/"etc/apt/sources.list";d=root/"etc/apt/sources.list.d"
         return ([p] if p.exists() or p.is_symlink() else []) + list(d.glob("*.list"))+list(d.glob("*.sources"))
+    if fmt=="apk":
+        p=root/"etc/apk/repositories";return ([p] if p.exists() or p.is_symlink() else [])+list((root/"etc/apk/repositories.d").glob("*.list"))
     return list((root/"etc/yum.repos.d").glob("*.repo"))
 
 class Manager:
@@ -173,7 +188,9 @@ class Manager:
             if j and (j["state"]!="active" or revision<=j["revision"] or j["fmt"]!=bundle.format):raise ValueError("源托管状态或版本冲突")
             if not j:j={"snapshot":request_id,"state":"applying","revision":0,"fmt":bundle.format,"files":{}}
             files=j["files"];replacement={}
-            paths=set(_files(self.root,bundle.format))|set(wanted)|{self.root/n for n in files}
+            scoped=bundle.format=="apk" and all(e.apk_os=="openwrt" for e in bundle.entries)
+            paths=(set() if scoped else set(_files(self.root,bundle.format)))|set(wanted)|{self.root/n for n in files}
+            if scoped and any(p.exists() and str(p.relative_to(self.root)) not in files for p in wanted):raise ValueError("Tenon 专用路径已被占用，不会覆盖")
             if len(paths)>MAX_FILES:raise ValueError("源文件过多")
             for p in sorted(paths):
                 _safe(p,self.root)

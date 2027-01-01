@@ -210,3 +210,48 @@ async def test_reverse_h2_tunnel_unary_server_stream_and_bidi_stream(tmp_path) -
         PLUGIN_ACTION_REGISTRY.unregister_plugin("loopback-plugin")
         await cleanup()
         await asyncio.wait_for(closed_ev.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_signed_stdio_session_rejects_disabled_unsigned_and_tampered_requests(monkeypatch):
+    import uuid
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+    from node_agent.gen.tenon_proto.tenon.node.v1.stdio_grpc import StdioServiceStub
+    from node_agent.gen.tenon_proto.tenon.node.v1.stdio_pb2 import McpSessionRequest
+
+    monkeypatch.delenv("TENON_MCP_SANDBOX_IMAGE", raising=False)
+    token = "test-stdio-tunnel"
+    safe = {"docker_manager": False}
+    context = RpcNodeContext(
+        config_getter=lambda: {"safe": safe}, token_getter=lambda: token,
+        outbound=GrpcOutboundBridge(lambda: "test-stdio"),
+    )
+    channel, _, cleanup = await _open_reversed_channel_pair(context)
+    try:
+        stub = StdioServiceStub(channel)
+        request = McpSessionRequest(request_id=str(uuid.uuid4()), command=["sample"], list_tools=True, timeout_seconds=10)
+
+        def signature():
+            return generate_grpc_signature(token, "/tenon.node.v1.StdioService/RunMcpSession",
+                                           request.SerializeToString(deterministic=True))
+
+        with pytest.raises(GRPCError) as disabled:
+            await stub.RunMcpSession(request, metadata=signature())
+        assert disabled.value.status == Status.PERMISSION_DENIED
+        safe["docker_manager"] = True
+        with pytest.raises(GRPCError) as unsigned:
+            await stub.RunMcpSession(request)
+        assert unsigned.value.status in (Status.UNAUTHENTICATED, Status.PERMISSION_DENIED)
+        metadata = signature()
+        request.command.append("changed")
+        with pytest.raises(GRPCError) as tampered:
+            await stub.RunMcpSession(request, metadata=metadata)
+        assert tampered.value.status in (Status.UNAUTHENTICATED, Status.PERMISSION_DENIED)
+        metadata = signature()
+        reply = await stub.RunMcpSession(request, metadata=metadata)
+        assert reply.error_code == "sandbox_unavailable" and reply.request_id == request.request_id
+        with pytest.raises(GRPCError):
+            await stub.RunMcpSession(request, metadata=metadata)
+    finally:
+        await cleanup()

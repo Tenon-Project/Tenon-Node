@@ -217,3 +217,10 @@ mappings:
     entrypoints: [node_agent/rpc/handlers/terminal.py:open_session]
     attack_types: [privilege_escalation, spoofing]
     matrix_refs: [node_terminal.local_pty_only_p0]
+  - test_id: tests.unit.test_download_quota_admission
+    surfaces: [node, plugin, storage, file]
+    entrypoints:
+      - node_agent/services/system_storage/data_root.py:QuotaGuard.check_admission
+      - node_agent/plugins/runtime_port.py:NodePluginRuntimePort.download_files
+    attack_types: [resource_exhaustion, validation]
+    matrix_refs: [node_storage.data_root_and_credentials]

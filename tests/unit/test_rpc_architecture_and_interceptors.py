@@ -134,7 +134,7 @@ def test_bootstrap_matches_all_proto_policies_exactly() -> None:
         if pol.service.startswith("tenon.node.v1.")
     }
     assert set(registered.keys()) == set(expected.keys())
-    assert len(registered) == 115
+    assert len(registered) == 119
     for fm, spec in registered.items():
         pol = expected[fm]
         assert spec.critical == pol.critical

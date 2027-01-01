@@ -6,6 +6,39 @@
 #
 # 每个步骤为独立函数并带独立退出码，便于 Agent 诊断"哪一步失败"。
 set -euo pipefail
+# TENON_MANAGED_OS_REPO_V1
+# TENON_MANAGED_APK_SSH_V1
+# 仅受控安装器能指定专用目录。所有包名仍由安装脚本固定，不执行仓库返回的命令。
+tenon_pkg() {
+  local exe="$1"; shift
+  local -a args=()
+  local d="${TENON_OS_REPO_DIR:-}"
+  if [[ -n "${TENON_OS_REPO_MANAGER:-}" ]]; then
+    case "$TENON_OS_REPO_MANAGER:$exe" in apt:apt-get|yum:dnf|yum:dnf5|yum:yum|apk:apk) ;; *) return 65;; esac
+    if [[ -n "$d" ]]; then
+      [[ "$d" =~ ^/(run|tmp)/tenon-osrepo-[0-9a-f]{32}$ && ! -L "$d" && -d "$d" && "$(stat -c '%u:%a' "$d")" == 0:700 ]] || return 65
+      if [[ "$exe" == apt-get ]]; then
+        args=(-o "Dir::Etc::sourcelist=$d/sources.list" -o Dir::Etc::sourceparts=- -o "Dir::Etc::netrc=$d/auth.conf" -o Dir::Etc::netrcparts=-
+          -o "Dir::State::lists=$d/lists" -o "Dir::Cache::archives=$d/archives" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+        if [[ -f "$d/panel-ca.pem" ]]; then args+=(-o "Acquire::https::CaInfo=$d/panel-ca.pem"); fi
+      elif [[ "$exe" == apk ]]; then
+        [[ "$(stat -f -c %T "$d")" == tmpfs && "$(stat -c '%u:%a' "$d/netrc")" == 0:600 && ! -L "$d/netrc" ]] || return 65
+        args=(--repositories-file "$d/repositories" --keys-dir "$d/keys" --cache-dir "$d/cache" --no-cache)
+        ( unset HTTP_AUTH HTTP_PROXY_AUTH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NETRC="$d/netrc"; if [[ -s "$d/panel-ca.pem" ]]; then export SSL_CERT_FILE="$d/panel-ca.pem"; fi
+          if [[ -f "$d/release-tool" || -d "$d/bin" && -e "$d/bin/wget" ]]; then
+            local b="$d/bin"; [[ ! -f "$d/release-tool" ]] || b=/opt/node-client/libexec/tenon-apk
+            [[ -x "$b/wget" ]] || exit 78; export PATH="$b:/usr/sbin:/usr/bin:/sbin:/bin" TENON_APK_SOURCES="$d/repositories"
+          fi
+          command apk "${args[@]}" "$@" )
+        return
+      else
+        args=("--setopt=reposdir=$d" "--setopt=cachedir=$d/cache" "--setopt=persistdir=$d/persist")
+      fi
+    fi
+  fi
+  command "$exe" "${args[@]}" "$@"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -42,6 +75,9 @@ ENABLE_SSL="true"
 TLS_CA_FILE=""
 TLS_CLIENT_CERT_FILE=""
 TLS_CLIENT_KEY_FILE=""
+PREFLIGHT_ONLY=0
+SOURCE_TMP=""
+CONTENT_ROOT=""
 
 # ---- 日志 ----
 log() { printf '[install] %s\n' "$*" >&2; }
@@ -116,6 +152,7 @@ Usage: install.sh [options]
   --install-dir PATH           安装目录（默认 /opt/node-client）
   --venv-dir PATH              虚拟环境目录（默认 <install-dir>/venv）
   --python-version VER         期望的 Python 版本（如 3.11，仅作记录与探测，不强制）
+  --preflight-only             仅校验已安装节点的目标源码与受管身份策略，不停服务
   --source-url URL             节点客户端源码包下载地址
   --source-sha256 HASH         源码包 SHA-256
   --requirements-url URL       requirements.txt 下载地址
@@ -171,6 +208,7 @@ while [[ $# -gt 0 ]]; do
     --tls-ca-file) TLS_CA_FILE="${2:-}"; shift 2 ;;
     --tls-client-cert-file) TLS_CLIENT_CERT_FILE="${2:-}"; shift 2 ;;
     --tls-client-key-file) TLS_CLIENT_KEY_FILE="${2:-}"; shift 2 ;;
+    --preflight-only) PREFLIGHT_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unsupported argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -210,18 +248,18 @@ ensure_python() {
   case "$pkg_mgr" in
     apt)
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -y
-      apt-get install -y python3 python3-venv python3-pip ca-certificates curl
+      tenon_pkg apt-get update -y
+      tenon_pkg apt-get install -y python3 python3-venv python3-pip ca-certificates curl
       ;;
     dnf)
       # --allowerasing 处理 curl-minimal 与 curl 的包冲突（Rocky/CentOS 常见）
-      dnf install -y --allowerasing python3 python3-pip ca-certificates curl
+      tenon_pkg dnf install -y --allowerasing python3 python3-pip ca-certificates curl
       ;;
     yum)
-      yum install -y python3 python3-pip ca-certificates curl
+      tenon_pkg yum install -y python3 python3-pip ca-certificates curl
       ;;
     apk)
-      apk add --no-cache python3 py3-pip ca-certificates curl bash
+      tenon_pkg apk add --no-cache python3 py3-pip ca-certificates curl bash
       ;;
     pacman)
       pacman -Sy --noconfirm python python-pip ca-certificates curl
@@ -303,31 +341,62 @@ install_deps() {
 # ============================================================
 # 步骤 5：部署源码包（下载 + sha256 校验 + 解包，防路径穿越）
 # ============================================================
-deploy_source() {
-  local src_archive="${INSTALL_DIR}/.source.tar.gz"
+prepare_source() {
+  local python="$1"
+  SOURCE_TMP="$(mktemp -d)"
+  local src_archive="$SOURCE_TMP/source.tar.gz"
   download_with_retry redirect-follow "$SOURCE_URL" "$src_archive" "${TENON_SOURCE_CA:-}" \
     || die "源码包下载失败（已重试 $DOWNLOAD_MAX_ATTEMPTS 次）"
   verify_sha256 "$src_archive" "$SOURCE_SHA256"
-  # 解包到临时目录再原子替换，避免半成品
-  local staging="${INSTALL_DIR}/.source-staging"
-  rm -rf "$staging"
-  mkdir -p "$staging"
-  tar -xzf "$src_archive" -C "$staging"
-  # 防路径穿越：拒绝绝对路径或 .. 成员
   if tar -tzf "$src_archive" | grep -E '^/|\.\.' ; then
     die "源码包包含不安全路径成员"
   fi
-  # 若解包后是单一顶层目录，提升其内容
-  local top
-  top="$(find "$staging" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
-  local count
-  count="$(find "$staging" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
-  if [[ "$count" -eq 1 && -n "$top" ]]; then
-    _sync_tree "$top/" "${INSTALL_DIR}/"
-  else
-    _sync_tree "$staging/" "${INSTALL_DIR}/"
+  if ! "$python" -I -B - "$src_archive" <<'PY_ARCHIVE'
+import pathlib, sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    seen = set()
+    for member in archive:
+        name = pathlib.PurePosixPath(member.name)
+        if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()) or name in seen:
+            raise SystemExit(1)
+        seen.add(name)
+PY_ARCHIVE
+  then
+    die "源码包成员不安全或格式非法"
   fi
-  rm -rf "$staging" "$src_archive"
+  local staging="$SOURCE_TMP/staging"
+  mkdir -p "$staging"
+  tar -xzf "$src_archive" -C "$staging" || die "源码包解包失败"
+  local top count
+  top="$(find "$staging" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+  count="$(find "$staging" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  CONTENT_ROOT="$staging"
+  if [[ "$count" -eq 1 && -n "$top" ]]; then
+    CONTENT_ROOT="$top"
+  fi
+}
+
+protected_source() {
+  [[ -f "$CONTENT_ROOT/node_agent/plugins/identity_policy.py" || -f "$CONTENT_ROOT/scripts/managed_identity_preflight.py" ]]
+}
+
+preflight_source() {
+  local python="$1" allow_new="${2:-0}"
+  if protected_source; then
+    [[ -f "$CONTENT_ROOT/scripts/managed_identity_preflight.py" ]] || die "目标发行版缺少受管身份策略前置校验入口"
+    [[ ! -e "$CONTENT_ROOT/$CONFIG_NAME" ]] || die "目标源码包不得覆盖宿主配置"
+    local args=("--config" "$CONFIG_PATH" "--release-sha256" "$SOURCE_SHA256")
+    if [[ "$allow_new" == 1 ]]; then
+      args+=("--allow-missing-new-config")
+    fi
+    "$python" -I -B "$CONTENT_ROOT/scripts/managed_identity_preflight.py" "${args[@]}" \
+      || die "目标发行版受管身份策略前置校验失败"
+  fi
+}
+
+deploy_source() {
+  [[ -n "$CONTENT_ROOT" && -d "$CONTENT_ROOT" ]] || die "目标源码未准备"
+  _sync_tree "$CONTENT_ROOT/" "$INSTALL_DIR/"
 }
 
 # 同步目录树：优先 rsync，不可用时回退到 cp -a（部分发行版 slim 镜像无 rsync）
@@ -346,6 +415,15 @@ _sync_tree() {
 # ============================================================
 ensure_docker() {
   local pkg_mgr="$1"
+  if [[ -n "${TENON_OS_REPO_MANAGER:-}" ]] && ! command -v docker >/dev/null 2>&1; then
+    case "$pkg_mgr" in
+      apt) tenon_pkg apt-get install -y docker-ce docker-ce-cli containerd.io ;;
+      dnf|yum) tenon_pkg "$pkg_mgr" install -y docker-ce docker-ce-cli containerd.io ;;
+      *) return 65;;
+    esac
+    command -v docker >/dev/null 2>&1
+    return
+  fi
   if command -v docker >/dev/null 2>&1; then
     log "docker 已安装，跳过"
     return 0
@@ -375,7 +453,7 @@ https://download.docker.com/linux/$(. /etc/os-release; echo "$ID") $(lsb_release
       yum install -y docker-ce docker-ce-cli containerd.io
       ;;
     apk)
-      apk add --no-cache docker docker-cli-compose
+      tenon_pkg apk add --no-cache docker docker-cli-compose
       ;;
     pacman)
       pacman -Sy --noconfirm docker docker-compose
@@ -593,6 +671,27 @@ verify_sha256() {
 main() {
   log "安装目录: $INSTALL_DIR"
   log "虚拟环境: $VENV_DIR"
+  local existing_install=0
+  local template_path=""
+  trap '[[ -n "${SOURCE_TMP:-}" ]] && rm -rf -- "$SOURCE_TMP"; [[ -z "${template_path:-}" ]] || rm -f -- "$template_path"' EXIT
+  if [[ -e "$INSTALL_DIR/VERSION" || -d "$INSTALL_DIR/node_agent" || -f "$VENV_DIR/pyvenv.cfg" ]]; then
+    existing_install=1
+  fi
+  if [[ "$existing_install" == 1 || "$PREFLIGHT_ONLY" == 1 ]]; then
+    local check_python="$VENV_PYTHON"
+    [[ -x "$check_python" ]] || check_python="$VENV_DIR/bin/python3"
+    [[ -x "$check_python" ]] || check_python="$(command -v python3 || true)"
+    [[ -x "$check_python" ]] || die "现有节点前置校验需要本机 Python"
+    prepare_source "$check_python"
+    preflight_source "$check_python"
+    if [[ "$PREFLIGHT_ONLY" == 1 ]]; then
+      log "前置校验通过；未修改现有服务"
+      return 0
+    fi
+    if protected_source; then
+      die "现有节点受管身份策略发行版须使用保留原配置与备份的 upgrade.sh"
+    fi
+  fi
   mkdir -p "$INSTALL_DIR"
 
   log "步骤1: 探测包管理器"
@@ -607,6 +706,9 @@ main() {
   log "步骤2.5: 校验 Python 版本"
   local py_bin
   py_bin="$(resolve_python)"
+  if [[ -z "$CONTENT_ROOT" ]]; then
+    prepare_source "$py_bin"
+  fi
 
   log "步骤3: 创建虚拟环境"
   log "pip 索引: $PIP_INDEX_URL"
@@ -628,7 +730,8 @@ main() {
     log "步骤5: 跳过 Docker 安装"
   fi
 
-  log "步骤6: 部署源码包"
+  log "步骤6: 前置校验并部署源码包"
+  preflight_source "$VENV_PYTHON" "$((1-existing_install))"
   deploy_source
 
   log "步骤7: 校验并配置 mTLS gRPC 引导参数"
@@ -642,10 +745,7 @@ main() {
 
   log "步骤9: 渲染服务单元"
   local unit_path
-  local template_path
   template_path="$(mktemp)"
-  # trap 用 :- 防 unbound（set -u 下退出时局部变量可能已脱离作用域）
-  trap 'rm -f "${template_path:-}"' EXIT
   if [[ -n "$SERVICE_TEMPLATE_PATH" && -f "$SERVICE_TEMPLATE_PATH" ]]; then
     cp "$SERVICE_TEMPLATE_PATH" "$template_path"
   elif [[ -f "${SCRIPT_DIR}/node-client.service" ]]; then

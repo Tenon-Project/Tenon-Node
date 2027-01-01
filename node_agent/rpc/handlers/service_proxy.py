@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import os
 import ssl
 import time
 from typing import Protocol
@@ -27,6 +28,7 @@ from node_agent.rpc.handlers.service_endpoints import (
     BoundLocalEndpoint,
     DEFAULT_ENDPOINT_REGISTRY,
     ServiceEndpointRegistry,
+    sync_granted_endpoints_from_panel,
 )
 from node_agent.rpc.registry import RpcModuleRegistry
 from utils.logger import logger
@@ -484,36 +486,52 @@ class _BoundedOutboundSender:
     async def enqueue(self, frame: service_proxy_pb2.Frame) -> None:
         """按帧数上限（8 帧）与字节上限（512 KiB）施加背压并入队待发帧。"""
         data_len = len(frame.data.payload) if frame.WhichOneof("kind") == "data" else 0
+        if self._closed:
+            raise ConnectionError("ServiceProxy outbound stream closed")
         if data_len > 0:
             async with self._space_cond:
                 while not self._closed and (self._queued_bytes + data_len) > MAX_QUEUED_BYTES:
                     await self._space_cond.wait()
                 if self._closed:
-                    return
+                    raise ConnectionError("ServiceProxy outbound stream closed")
                 self._queued_bytes += data_len
         await self._queue.put(frame)
+        if self._closed:
+            raise ConnectionError("ServiceProxy outbound stream closed")
 
     async def close(self) -> None:
         """通知出站泵排空并退出。"""
         async with self._space_cond:
+            if self._closed:
+                return
             self._closed = True
             self._space_cond.notify_all()
         await self._queue.put(None)
 
     async def pump(self) -> None:
         """持续将队列中的帧写入底层 gRPC stream 并释放字节预算。"""
-        while True:
-            frame = await self._queue.get()
-            if frame is None:
-                break
-            data_len = len(frame.data.payload) if frame.WhichOneof("kind") == "data" else 0
-            try:
-                await self._stream.send_message(frame)
-            finally:
-                if data_len > 0:
-                    async with self._space_cond:
-                        self._queued_bytes = max(0, self._queued_bytes - data_len)
-                        self._space_cond.notify_all()
+        try:
+            while True:
+                frame = await self._queue.get()
+                if frame is None:
+                    break
+                data_len = len(frame.data.payload) if frame.WhichOneof("kind") == "data" else 0
+                try:
+                    await self._stream.send_message(frame)
+                finally:
+                    if data_len > 0:
+                        async with self._space_cond:
+                            self._queued_bytes = max(0, self._queued_bytes - data_len)
+                            self._space_cond.notify_all()
+        finally:
+            # The transport may already be reset when the last response bytes
+            # arrive. Wake every blocked producer and any pending close sentinel.
+            async with self._space_cond:
+                self._closed = True
+                self._queued_bytes = 0
+                self._space_cond.notify_all()
+            while not self._queue.empty():
+                self._queue.get_nowait()
 
 
 async def _send_error_only(
@@ -591,6 +609,28 @@ async def handle_service_proxy_open(
         int(open_msg.endpoint_generation),
         _on_endpoint_invalidated,
     )
+    if (
+        lease is None
+        and acquire_err == service_proxy_pb2.PROXY_ERROR_CODE_ENDPOINT_NOT_FOUND
+        and registry is DEFAULT_ENDPOINT_REGISTRY
+    ):
+        panel_internal_url = str(os.getenv("TENON_PANEL_INTERNAL_URL") or "").strip()
+        if panel_internal_url:
+            try:
+                await asyncio.to_thread(
+                    sync_granted_endpoints_from_panel,
+                    panel_internal_url=panel_internal_url,
+                    node_uuid=ctx.node_uuid(),
+                    node_token=ctx.token_getter(),
+                    registry=registry,
+                )
+            except Exception as exc:
+                logger.debug(f"On-demand granted endpoint sync skipped: {exc}")
+            lease, acquire_err = registry.acquire_stream(
+                open_msg.endpoint_ref,
+                int(open_msg.endpoint_generation),
+                _on_endpoint_invalidated,
+            )
     if lease is None:
         await _send_error_only(stream, acquire_err, request_id)
         return
@@ -922,10 +962,12 @@ async def handle_service_proxy_open(
         try:
             if open_msg.upgrade:
                 done_set, _ = await asyncio.wait(
-                    {gw_to_up_task, up_to_gw_task, revoked_watch_task},
+                    {gw_to_up_task, up_to_gw_task, revoked_watch_task, outbound_pump_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if revoked_watch_task in done_set:
+                if outbound_pump_task in done_set:
+                    outbound_pump_task.result()
+                elif revoked_watch_task in done_set:
                     await outbound.enqueue(
                         service_proxy_pb2.Frame(
                             cancel=service_proxy_pb2.Cancel(
@@ -941,13 +983,16 @@ async def handle_service_proxy_open(
             else:
                 # 标准 HTTP / SSE：响应结束即可完成，但期间若入站报错或端点失效则立即终止
                 while not up_to_gw_task.done():
-                    wait_targets: set[asyncio.Task[object]] = {up_to_gw_task, revoked_watch_task}  # type: ignore[assignment]
+                    wait_targets: set[asyncio.Task[object]] = {up_to_gw_task, revoked_watch_task, outbound_pump_task}  # type: ignore[assignment]
                     if not gw_to_up_task.done():
                         wait_targets.add(gw_to_up_task)  # type: ignore[arg-type]
                     done_set, _ = await asyncio.wait(
                         wait_targets,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if outbound_pump_task in done_set:
+                        outbound_pump_task.result()
+                        break
                     if revoked_watch_task in done_set:
                         await outbound.enqueue(
                             service_proxy_pb2.Frame(
@@ -966,7 +1011,7 @@ async def handle_service_proxy_open(
                     if up_exc is not None:
                         raise up_exc
         except asyncio.CancelledError:
-            pass
+            outbound_pump_task.cancel()
         except _ProtocolViolationError:
             err_code = (
                 abort_code_holder[0]
@@ -980,32 +1025,45 @@ async def handle_service_proxy_open(
             )
         except (ConnectionError, OSError, asyncio.IncompleteReadError) as exc:
             logger.debug(f"ServiceProxy upstream stream ended with I/O error req={request_id}: {exc}")
-            await outbound.enqueue(
-                service_proxy_pb2.Frame(
-                    error=service_proxy_pb2.Error(
-                        code=service_proxy_pb2.PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
-                        request_id=request_id,
+            if not outbound_pump_task.done():
+                await outbound.enqueue(
+                    service_proxy_pb2.Frame(
+                        error=service_proxy_pb2.Error(
+                            code=service_proxy_pb2.PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
+                            request_id=request_id,
+                        )
                     )
                 )
-            )
         finally:
             for t in (gw_to_up_task, up_to_gw_task, revoked_watch_task):
                 if not t.done():
                     t.cancel()
             await asyncio.gather(gw_to_up_task, up_to_gw_task, revoked_watch_task, return_exceptions=True)
-            await outbound.close()
-            await asyncio.gather(outbound_pump_task, return_exceptions=True)
-    finally:
-        if premature_recv_task is not None and not premature_recv_task.done():
-            premature_recv_task.cancel()
-            await asyncio.gather(premature_recv_task, return_exceptions=True)
-        if writer is not None:
-            writer.close()
             try:
-                await writer.wait_closed()
-            except Exception:
+                if not outbound_pump_task.done():
+                    # Drain valid slow clients normally. Transport reset wakes
+                    # the bounded queue; cancellation aborts the pump below.
+                    await outbound.close()
+                    await asyncio.shield(outbound_pump_task)
+            except (TimeoutError, ConnectionError, OSError):
                 pass
-        lease.release()
+            finally:
+                if not outbound_pump_task.done():
+                    outbound_pump_task.cancel()
+                await asyncio.gather(outbound_pump_task, return_exceptions=True)
+    finally:
+        try:
+            if premature_recv_task is not None and not premature_recv_task.done():
+                premature_recv_task.cancel()
+                await asyncio.gather(premature_recv_task, return_exceptions=True)
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(),timeout=2)
+                except Exception:
+                    pass
+        finally:
+            lease.release()
 
 
 @REGISTRY.rpc_method(

@@ -27,6 +27,27 @@ _META = ("job_id","request_id","seq","stream","stream_offset")
 _FIELDS = frozenset((*_META,"version","key_id","ephemeral_public","nonce","ciphertext_b64"))
 _RAW_FIELDS = frozenset((*_META,"phase","bytes_b64","overlap_b64","raw_digest","overlap_digest"))
 _DELTA_FIELDS = (_RAW_FIELDS - {"overlap_b64"}) | {"tail_digest"}
+_PREFIX_FIELDS = _DELTA_FIELDS | {"prefix_length"}
+_GAP_FIELDS = frozenset((*_META,"phase","record_type","gap_size","observed_from_ms","observed_to_ms"))
+
+def _valid_payload(payload, *, allow_gap=False):
+    if type(payload) is not dict or payload.get("phase") != "launch":
+        return False
+    fields = set(payload)
+    if fields in (_RAW_FIELDS, _DELTA_FIELDS):
+        return True
+    if not allow_gap:
+        return False
+    if fields == _PREFIX_FIELDS:
+        prefix,offset = payload.get("prefix_length"),payload.get("stream_offset")
+        return type(prefix) is int and type(offset) is int and 0 <= prefix <= min(65536,offset)
+    if fields == _GAP_FIELDS:
+        size,offset,first,last = (payload.get(k) for k in
+                                 ("gap_size","stream_offset","observed_from_ms","observed_to_ms"))
+        return (payload.get("record_type") == "gap" and all(type(x) is int for x in (size,offset,first,last))
+                and 0 < size <= _POS and 0 <= offset <= _POS-size and 0 < first <= last <= _POS)
+    return False
+
 
 class OutputEnvelopeError(ValueError):
     pass
@@ -69,8 +90,8 @@ def _derive(shared,aad):
     return HKDF(algorithm=hashes.SHA256(),length=32,salt=hashlib.sha256(_DOMAIN+b"/agreement").digest(),
                 info=_DOMAIN+b"/aead/"+hashlib.sha256(aad).digest()).derive(shared)
 
-def seal_output(node_uuid,action,payload,public_key):
-    if type(payload) is not dict or set(payload) not in (_RAW_FIELDS, _DELTA_FIELDS) or payload.get("phase")!="launch":
+def seal_output(node_uuid,action,payload,public_key,*,allow_gap=False):
+    if not _valid_payload(payload,allow_gap=allow_gap):
         raise OutputEnvelopeError("invalid source output frame")
     recipient=_public(public_key)
     metadata=_meta(node_uuid,action,payload)

@@ -401,3 +401,84 @@ def test_nvidia_nvml_handle_failure_falls_back_to_nvidia_smi(monkeypatch) -> Non
     assert len(calls) == 1
     assert result[0]["uuid"] == "GPU-0"
     assert result[0]["source"] == "nvidia-smi"
+
+
+def test_history_backpressure_restarts_only_telemetry_stream(monkeypatch):
+    from unittest.mock import MagicMock
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+
+    async def exercise():
+        client = SimpleNamespace(_closing=False, _services=None, _telemetry_interval=5)
+        failed, recovered = AsyncMock(), AsyncMock()
+        failed.send_message.side_effect = GRPCError(Status.RESOURCE_EXHAUSTED, "telemetry buffer full")
+        stub = MagicMock()
+        first, second = MagicMock(), MagicMock()
+        first.__aenter__ = AsyncMock(return_value=failed)
+        first.__aexit__ = AsyncMock(return_value=False)
+        second.__aenter__ = AsyncMock(return_value=recovered)
+        second.__aexit__ = AsyncMock(return_value=False)
+        stub.PushTelemetry.open.side_effect = [first, second]
+        waits = []
+        async def sleep(delay):
+            waits.append(delay)
+            if len(waits) == 2:
+                client._closing = True
+        collect = AsyncMock()
+        monkeypatch.setattr(client_tunnel, "_collect_telemetry_batch_proto", collect)
+        monkeypatch.setattr(client_tunnel, "asyncio", SimpleNamespace(sleep=sleep))
+        await client_tunnel.NodeGrpcTunnelClient._telemetry_loop(client, stub, "example")
+        assert stub.PushTelemetry.open.call_count == 2
+        assert waits[0] == 5
+        assert [call.args[1] for call in collect.await_args_list] == [1, 2]
+        recovered.end.assert_awaited_once()
+        recovered.recv_message.assert_awaited_once()
+    asyncio.run(exercise())
+
+
+def test_telemetry_non_history_errors_and_cancellation_propagate(monkeypatch):
+    import pytest
+    from unittest.mock import MagicMock
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+
+    async def exercise(exc):
+        client = SimpleNamespace(_closing=False, _services=None, _telemetry_interval=5)
+        stream = AsyncMock()
+        stream.send_message.side_effect = exc
+        stub = MagicMock()
+        stub.PushTelemetry.open.return_value.__aenter__.return_value = stream
+        monkeypatch.setattr(client_tunnel, "_collect_telemetry_batch_proto", AsyncMock())
+        with pytest.raises(type(exc)) as result:
+            await client_tunnel.NodeGrpcTunnelClient._telemetry_loop(client, stub, "example")
+        assert result.value is exc
+        assert stub.PushTelemetry.open.call_count == 1
+
+    for exc in (GRPCError(Status.RESOURCE_EXHAUSTED, "other quota"), GRPCError(Status.UNAUTHENTICATED, "cert"), GRPCError(Status.UNAVAILABLE, "disconnected"), asyncio.CancelledError()):
+        asyncio.run(exercise(exc))
+
+
+def test_new_inventory_loop_republishes_unchanged_inventory(monkeypatch):
+    async def exercise():
+        client = SimpleNamespace(
+            _closing=False, _last_inventory_hash="previous-generation", _heartbeat_interval=5
+        )
+        report = AsyncMock()
+        stub = SimpleNamespace(ReportInventory=report)
+        inventory = SimpleNamespace(SerializeToString=lambda deterministic: b"same inventory")
+        async def collect_in_thread(_func, _node_uuid):
+            return inventory
+        current_ticks = 0
+        async def sleep(_delay):
+            nonlocal current_ticks
+            current_ticks += 1
+            if current_ticks == 2:
+                client._closing = True
+        monkeypatch.setattr(client_tunnel,"asyncio",SimpleNamespace(to_thread=collect_in_thread,sleep=sleep))
+        await client_tunnel.NodeGrpcTunnelClient._inventory_loop(client,stub,"node")
+        report.assert_awaited_once_with(inventory)
+        current_ticks = 0
+        client._closing = False
+        await client_tunnel.NodeGrpcTunnelClient._inventory_loop(client,stub,"node")
+        assert report.await_count == 2
+    asyncio.run(exercise())

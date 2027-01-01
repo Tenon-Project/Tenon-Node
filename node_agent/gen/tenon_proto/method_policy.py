@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 @dataclass(frozen=True)
 class RpcMethodPolicy:
-    """从 proto (tenon.options.v1.security) 提取的冻结方法安全策略。"""
+    """从 proto ``(tenon.options.v1.security)`` 提取的冻结方法安全策略。"""
 
     full_method: str
     service: str
@@ -141,6 +141,18 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
         audit_category="gateway.internal",
         client_streaming=False,
         server_streaming=False,
+    ),
+    "/tenon.internal.v1.GatewayRelay/Forward": RpcMethodPolicy(
+        full_method="/tenon.internal.v1.GatewayRelay/Forward",
+        service="tenon.internal.v1.GatewayRelay",
+        method="Forward",
+        critical=True,
+        permission_code="internal.gateway_relay.forward",
+        safe_flag="",
+        default_timeout_ms=0,
+        audit_category="gateway.relay",
+        client_streaming=True,
+        server_streaming=True,
     ),
     "/tenon.node.v1.CommandExecutionService/AbortShell": RpcMethodPolicy(
         full_method="/tenon.node.v1.CommandExecutionService/AbortShell",
@@ -1318,6 +1330,30 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
         client_streaming=False,
         server_streaming=True,
     ),
+    "/tenon.node.v1.ServiceProxy/Open": RpcMethodPolicy(
+        full_method="/tenon.node.v1.ServiceProxy/Open",
+        service="tenon.node.v1.ServiceProxy",
+        method="Open",
+        critical=True,
+        permission_code="node.service_proxy.open",
+        safe_flag="",
+        default_timeout_ms=0,
+        audit_category="node.service_proxy",
+        client_streaming=True,
+        server_streaming=True,
+    ),
+    "/tenon.node.v1.StdioService/RunMcpSession": RpcMethodPolicy(
+        full_method="/tenon.node.v1.StdioService/RunMcpSession",
+        service="tenon.node.v1.StdioService",
+        method="RunMcpSession",
+        critical=True,
+        permission_code="node.docker.write",
+        safe_flag="docker_manager",
+        default_timeout_ms=135000,
+        audit_category="node.docker",
+        client_streaming=False,
+        server_streaming=False,
+    ),
     "/tenon.node.v1.StorageService/CollectStorageInventory": RpcMethodPolicy(
         full_method="/tenon.node.v1.StorageService/CollectStorageInventory",
         service="tenon.node.v1.StorageService",
@@ -1426,6 +1462,18 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
         client_streaming=False,
         server_streaming=False,
     ),
+    "/tenon.node.v1.SystemOperationService/ApplyManagedRepo": RpcMethodPolicy(
+        full_method="/tenon.node.v1.SystemOperationService/ApplyManagedRepo",
+        service="tenon.node.v1.SystemOperationService",
+        method="ApplyManagedRepo",
+        critical=True,
+        permission_code="os_package_proxy.node_bind",
+        safe_flag="system_maintenance",
+        default_timeout_ms=30000,
+        audit_category="node.maintenance",
+        client_streaming=False,
+        server_streaming=False,
+    ),
     "/tenon.node.v1.SystemOperationService/CancelMaintenance": RpcMethodPolicy(
         full_method="/tenon.node.v1.SystemOperationService/CancelMaintenance",
         service="tenon.node.v1.SystemOperationService",
@@ -1474,6 +1522,18 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
         client_streaming=False,
         server_streaming=False,
     ),
+    "/tenon.node.v1.SystemOperationService/GetManagedRepoState": RpcMethodPolicy(
+        full_method="/tenon.node.v1.SystemOperationService/GetManagedRepoState",
+        service="tenon.node.v1.SystemOperationService",
+        method="GetManagedRepoState",
+        critical=True,
+        permission_code="os_package_proxy.read",
+        safe_flag="system_maintenance",
+        default_timeout_ms=10000,
+        audit_category="node.maintenance",
+        client_streaming=False,
+        server_streaming=False,
+    ),
     "/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute": RpcMethodPolicy(
         full_method="/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute",
         service="tenon.node.v1.SystemOperationService",
@@ -1498,6 +1558,18 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
         client_streaming=False,
         server_streaming=False,
     ),
+    "/tenon.node.v1.SystemOperationService/RestoreManagedRepo": RpcMethodPolicy(
+        full_method="/tenon.node.v1.SystemOperationService/RestoreManagedRepo",
+        service="tenon.node.v1.SystemOperationService",
+        method="RestoreManagedRepo",
+        critical=True,
+        permission_code="os_package_proxy.node_bind",
+        safe_flag="system_maintenance",
+        default_timeout_ms=30000,
+        audit_category="node.maintenance",
+        client_streaming=False,
+        server_streaming=False,
+    ),
     "/tenon.node.v1.TerminalService/OpenSession": RpcMethodPolicy(
         full_method="/tenon.node.v1.TerminalService/OpenSession",
         service="tenon.node.v1.TerminalService",
@@ -1514,6 +1586,14 @@ METHOD_POLICIES: MappingProxyType[str, RpcMethodPolicy] = MappingProxyType({
 
 
 def get_method_policy(full_method: str) -> RpcMethodPolicy | None:
+    """按完整 gRPC 方法路径返回冻结的安全策略。
+
+    Args:
+        full_method: 完整的 gRPC 方法路径。
+
+    Returns:
+        匹配的 ``RpcMethodPolicy`` 对象，未注册时返回 ``None``。
+    """
     return METHOD_POLICIES.get(full_method)
 
 

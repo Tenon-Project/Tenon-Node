@@ -92,6 +92,9 @@ class SystemProfile:
     windows_update_service_state: str = ""
     windows_update_policy_state: str = ""
     windows_update_wsus_managed: bool = False
+    openwrt_target: str=""
+    openwrt_arch: str=""
+    kernel_vermagic: str=""
     repository_endpoints: tuple[str, ...] = ()
     repository_configuration_verified: bool = True
 
@@ -107,6 +110,7 @@ class SystemProfile:
             "id_like": list(self.id_like),
             "version_id": self.version_id,
             "version_codename": self.version_codename,
+            "openwrt_target":self.openwrt_target,"openwrt_arch":self.openwrt_arch,"kernel_vermagic":self.kernel_vermagic,
             "pretty_name": self.pretty_name,
             "init_system": self.init_system,
             "package_manager": self.package_manager,
@@ -155,13 +159,13 @@ def _first_command(*names: str) -> str:
 
 
 _LINUX_MANAGER_FAMILIES = {
-    "apt-get": frozenset({"debian", "ubuntu", "linuxmint", "kali", "raspbian"}),
-    "dnf5": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol"}),
-    "dnf": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol"}),
-    "yum": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol"}),
+    "apt-get": frozenset({"debian", "ubuntu", "linuxmint", "kali", "raspbian", "deepin", "uos", "loongnix", "openkylin"}),
+    "dnf5": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol", "openeuler", "opencloudos", "anolis", "kylin"}),
+    "dnf": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol", "openeuler", "opencloudos", "anolis", "kylin"}),
+    "yum": frozenset({"rhel", "fedora", "centos", "rocky", "almalinux", "amzn", "ol", "openeuler", "opencloudos", "anolis", "kylin"}),
     "zypper": frozenset({"opensuse", "sles", "sled", "suse"}),
     "pacman": frozenset({"arch", "manjaro"}),
-    "apk": frozenset({"alpine"}),
+    "apk": frozenset({"alpine","openwrt"}),
 }
 
 
@@ -175,6 +179,8 @@ def _linux_package_manager(linux_id: str, id_like: Iterable[str]) -> str:
 
 
 def _redact_output(value: str) -> str:
+    value=re.sub(r"(?i)\b(?:task|node)_[A-Za-z0-9_-]{43}\b","[redacted]",value)
+    value=re.sub(r"(?i)\bHTTP_AUTH\s*=\s*[^\s]+","HTTP_AUTH=[redacted]",value)
     value = URL_CREDENTIAL_RE.sub(r"\1***:***@", value)
     value = AUTHORIZATION_RE.sub(r"\1***", value)
     value = QUERY_SECRET_RE.sub(r"\1***", value)
@@ -569,11 +575,25 @@ def detect_system_profile() -> SystemProfile:
         like = tuple(item.lower() for item in release.get("ID_LIKE", "").split() if item)
         manager = _linux_package_manager(linux_id, like)
         capabilities = _capabilities_for_manager(manager, elevated or supports_sudo)
+        wrt=_read_os_release((Path("/etc/openwrt_release"),)) if linux_id=="openwrt" else {}
+        kver=""
+        if wrt:
+            try:
+                # The active kernel's installed feed file declares an exact kmods ABI.
+                files=sorted(Path("/etc/apk/repositories.d").glob("*.list"))[:16]
+                for rf in files:
+                    if rf.is_symlink() or rf.stat().st_size>65536:continue
+                    m=re.search(r"/kmods/([A-Za-z0-9._+-]{1,128})/packages\.adb(?:\s|$)",rf.read_text())
+                    if m:kver=m[1];break
+            except OSError:pass
+        if manager in ("apt-get","dnf","dnf5","yum","apk") and elevated:
+            capabilities = (*capabilities,"os_package_proxy_v1")
         repository_endpoints, repository_configuration_verified = _repository_configuration(manager)
         return SystemProfile(
             os_family="linux", product_name=release.get("NAME", "Linux"),
             version=release.get("VERSION", platform.release()), build_version=platform.version(),
             architecture=architecture, linux_id=linux_id, id_like=like,
+            openwrt_target=wrt.get("DISTRIB_TARGET",""),openwrt_arch=wrt.get("DISTRIB_ARCH",""),kernel_vermagic=kver,
             version_id=release.get("VERSION_ID", ""), version_codename=release.get("VERSION_CODENAME", ""),
             pretty_name=release.get("PRETTY_NAME", ""), init_system=_init_system(), package_manager=manager,
             execution_identity=identity, elevated=elevated, supports_sudo=supports_sudo,
@@ -880,7 +900,8 @@ class SystemMaintenanceExecutor:
             return False
         return False
 
-    async def execute(self, request_id: str, profile: SystemProfile, operation: OperationName, *, packages: Iterable[str] = (), update_ids: Iterable[str] = (), query: str = "", package_kind: str = "formula", timeout_seconds: int = 3600, progress: ProgressCallback | None = None) -> int:
+    async def execute(self, request_id: str, profile: SystemProfile, operation: OperationName, *, packages: Iterable[str] = (), update_ids: Iterable[str] = (), query: str = "", package_kind: str = "formula", timeout_seconds: int = 3600, progress: ProgressCallback | None = None,
+                      repo_config=None) -> int:
         if operation not in profile.capabilities:
             raise MaintenanceExecutionError("CAPABILITY_UNSUPPORTED", "节点不支持该维护操作")
         if self._requires_elevation(profile, operation) and not profile.elevated:
@@ -920,10 +941,46 @@ class SystemMaintenanceExecutor:
             return code
         else:
             argv = PackageManagerAdapter(profile.package_manager).argv_for(operation, packages, query, package_kind)
+        if repo_config is not None:
+            from node_agent.services.managed_repos import ephemeral
+            bundle,origin=repo_config
+            if argv[0] not in ("apt-get","apt-cache","dnf","dnf5","yum","apk"):
+                raise MaintenanceExecutionError("REPOSITORY_UNSUPPORTED","该操作不能使用隔离软件源")
+            with ephemeral(bundle,origin,request_id) as overrides:
+                if argv[0]=="apk":
+                    from node_agent.services.managed_apk import ephemeral_auth
+                    with ephemeral_auth(bundle,repo=overrides[1]) as (private_env,fds):
+                        env=dict(_execution_environment(profile) or os.environ)
+                        for k in ("HTTP_AUTH","HTTP_PROXY_AUTH","http_proxy","https_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","all_proxy"):env.pop(k,None)
+                        env.update(private_env)
+                        code=await self._run(request_id,(argv[0],*overrides,*argv[1:]),timeout_seconds,progress,environment=env,
+                            inherited_fds=fds,capture_stdout=operation in {"search_packages","check_system_updates","check_package_updates","list_installed_packages","get_package_info"})
+                else:
+                    if argv[0] in ("apt-get","apt-cache") and operation!="refresh_package_metadata":
+                        refresh=await self._run(request_id,("apt-get",*overrides,"update"),min(timeout_seconds,180),progress,
+                            environment=_execution_environment(profile))
+                        if refresh:return refresh
+                    code=await self._run(request_id,(argv[0],*overrides,*argv[1:]),timeout_seconds,progress,
+                        capture_stdout=operation in {"search_packages","check_system_updates","check_package_updates","list_installed_packages","get_package_info"},
+                        success_exit_codes=_success_exit_codes(profile,operation),environment=_execution_environment(profile))
+            if operation=="search_packages":
+                self._structured_results[request_id]={"packages":_parse_package_search_output(self._captured_stdout.pop(request_id,""),package_kind)}
+            elif operation in {"check_system_updates","check_package_updates","list_installed_packages","get_package_info"}:
+                self._structured_results[request_id]=_parse_package_listing_output(self._captured_stdout.pop(request_id,""),manager=profile.package_manager,operation=operation)
+            return code
+        if argv[0]=="apk":
+            from node_agent.services import openwrt_apk_scope as scoped
+            managed=Path("/")/scoped.SCOPE
+            if (managed/"repositories").exists():
+                # An active scoped OpenWrt binding must never fall back to the original public sources.
+                env=scoped.scoped_env(Path("/"),managed/"repositories");env["SSL_CERT_FILE"]=str(managed/"ca.pem")
+                argv=(argv[0],"--repositories-file",str(managed/"repositories"),"--keys-dir",str(managed/"keys"),"--no-cache",*argv[1:])
+            else:env=_execution_environment(profile)
+        else:env=_execution_environment(profile)
         capture_output = operation in {"search_packages", "check_system_updates", "check_package_updates", "list_installed_packages", "get_package_info"}
         code = await self._run(
             request_id, argv, timeout_seconds, progress, capture_stdout=capture_output,
-            success_exit_codes=_success_exit_codes(profile, operation), environment=_execution_environment(profile),
+            success_exit_codes=_success_exit_codes(profile, operation), environment=env,
         )
         if operation == "search_packages":
             self._structured_results[request_id] = {"packages": _parse_package_search_output(self._captured_stdout.pop(request_id, ""), package_kind)}
@@ -947,9 +1004,9 @@ class SystemMaintenanceExecutor:
     def take_structured_result(self, request_id: str) -> dict[str, object]:
         return self._structured_results.pop(request_id, {})
 
-    async def _run(self, request_id: str, argv: tuple[str, ...], timeout_seconds: int, progress: ProgressCallback | None, input_data: bytes | None = None, capture_stdout: bool = False, success_exit_codes: frozenset[int] = frozenset({0}), environment: dict[str, str] | None = None) -> int:
+    async def _run(self, request_id: str, argv: tuple[str, ...], timeout_seconds: int, progress: ProgressCallback | None, input_data: bytes | None = None, capture_stdout: bool = False, success_exit_codes: frozenset[int] = frozenset({0}), environment: dict[str, str] | None = None, inherited_fds: tuple[int,...]=()) -> int:
         try:
-            process = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE if input_data else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name != "nt", env=environment)
+            process = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE if input_data else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name != "nt", env=environment, **({"pass_fds":inherited_fds} if inherited_fds else {}))
         except OSError as exc:
             raise MaintenanceExecutionError("EXECUTION_START_FAILED", "无法启动受控维护进程", retryable=True) from exc
         self._processes[request_id] = process

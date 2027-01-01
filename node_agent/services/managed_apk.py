@@ -44,8 +44,11 @@ def merge_netrc(text,bundle):
 
 def render(bundle,root,private=None):
     from .managed_repos import _safe,CA_REL
-    result={};urls=[];keydir=private/"keys" if private else root/"etc/apk/keys"
+    from . import openwrt_apk_scope as scope
     osnames={e.apk_os for e in bundle.entries}
+    scoped=osnames=={"openwrt"}
+    base=(private or root/scope.SCOPE) if scoped else private
+    result={};urls=[];keydir=base/"keys" if base else root/"etc/apk/keys"
     if len(osnames)!=1:raise ValueError("APK 源布局混合")
     for entry in bundle.entries:
         entry_ok(entry)
@@ -54,8 +57,18 @@ def render(bundle,root,private=None):
             if file in result and result[file]!=value:raise ValueError("APK 公钥名称冲突")
             result[file]=value
         urls.extend(bundle.origin+"/apk/"+entry.slug+"/"+p for p in entry.apk_paths)
-    sourcefile=private/"repositories" if private else root/("etc/apk/repositories" if osnames=={"alpine"} else "etc/apk/repositories.d/tenon-managed.list")
+    sourcefile=base/"repositories" if base else root/"etc/apk/repositories"
     result[sourcefile]=(("\n".join(urls)+"\n").encode(),0o644)
+    if scoped:
+        scope.tools(root) # Never install a configuration which cannot authenticate safely.
+        if private:scope.memory_path(private)
+        result[base/"netrc"]=(credential(bundle).encode(),0o600)
+        if not private:
+            ca=root/CA_REL;_safe(ca,root)
+            if not ca.is_file() or ca.stat().st_size>262144:raise ValueError("缺少受信面板 CA")
+            result[base/"ca.pem"]=(ca.read_bytes(),0o644)
+            result[root/scope.WRAPPER]=(scope.SCRIPT,0o755)
+        return result
     if not private:
         netrc=root/"root/.netrc";_safe(netrc,root)
         if netrc.exists() and netrc.stat().st_mode&0o077:raise ValueError("现有 netrc 不是私有文件")
@@ -68,10 +81,16 @@ def render(bundle,root,private=None):
 
 
 @contextlib.contextmanager
-def ephemeral_auth(bundle,root=Path("/")):
+def ephemeral_auth(bundle,root=Path("/"),repo=None):
     """Use a host-scoped netrc stored only in a sealed memory fd, not wildcard HTTP_AUTH."""
     import fcntl
     from .managed_repos import CA_REL
+    if all(e.apk_os=="openwrt" for e in bundle.entries):
+        from . import openwrt_apk_scope as scope
+        if not repo:raise ValueError("OpenWrt APK 缺少单次包源")
+        env=scope.scoped_env(root,Path(repo))
+        yield env,()
+        return
     if not hasattr(os,"memfd_create"):raise ValueError("APK 临时身份需要 Linux memfd")
     fd=os.memfd_create("tenon-apk-auth",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
     try:

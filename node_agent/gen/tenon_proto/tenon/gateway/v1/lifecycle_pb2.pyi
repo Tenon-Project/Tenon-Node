@@ -88,17 +88,19 @@ class HeartbeatResponse(_message.Message):
     def __init__(self, ok: _Optional[bool] = ..., server_time_ms: _Optional[int] = ..., config_stale: _Optional[bool] = ...) -> None: ...
 
 class CpuInventoryInfo(_message.Message):
-    __slots__ = ("architecture", "processor", "core")
+    __slots__ = ("architecture", "processor", "core", "model")
     ARCHITECTURE_FIELD_NUMBER: _ClassVar[int]
     PROCESSOR_FIELD_NUMBER: _ClassVar[int]
     CORE_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
     architecture: str
     processor: int
     core: int
-    def __init__(self, architecture: _Optional[str] = ..., processor: _Optional[int] = ..., core: _Optional[int] = ...) -> None: ...
+    model: str
+    def __init__(self, architecture: _Optional[str] = ..., processor: _Optional[int] = ..., core: _Optional[int] = ..., model: _Optional[str] = ...) -> None: ...
 
 class NodeRefreshInfo(_message.Message):
-    __slots__ = ("system", "system_release", "system_build_version", "hostname", "boot_time", "cpu", "memory_total", "disks", "system_profile")
+    __slots__ = ("system", "system_release", "system_build_version", "hostname", "boot_time", "cpu", "memory_total", "disks", "system_profile", "storage_total_bytes", "storage_free_bytes")
     SYSTEM_FIELD_NUMBER: _ClassVar[int]
     SYSTEM_RELEASE_FIELD_NUMBER: _ClassVar[int]
     SYSTEM_BUILD_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -108,6 +110,8 @@ class NodeRefreshInfo(_message.Message):
     MEMORY_TOTAL_FIELD_NUMBER: _ClassVar[int]
     DISKS_FIELD_NUMBER: _ClassVar[int]
     SYSTEM_PROFILE_FIELD_NUMBER: _ClassVar[int]
+    STORAGE_TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    STORAGE_FREE_BYTES_FIELD_NUMBER: _ClassVar[int]
     system: str
     system_release: str
     system_build_version: str
@@ -117,7 +121,9 @@ class NodeRefreshInfo(_message.Message):
     memory_total: int
     disks: _containers.RepeatedCompositeFieldContainer[_common_pb2.DiskPartition]
     system_profile: _common_pb2.SystemProfile
-    def __init__(self, system: _Optional[str] = ..., system_release: _Optional[str] = ..., system_build_version: _Optional[str] = ..., hostname: _Optional[str] = ..., boot_time: _Optional[str] = ..., cpu: _Optional[_Union[CpuInventoryInfo, _Mapping]] = ..., memory_total: _Optional[int] = ..., disks: _Optional[_Iterable[_Union[_common_pb2.DiskPartition, _Mapping]]] = ..., system_profile: _Optional[_Union[_common_pb2.SystemProfile, _Mapping]] = ...) -> None: ...
+    storage_total_bytes: int
+    storage_free_bytes: int
+    def __init__(self, system: _Optional[str] = ..., system_release: _Optional[str] = ..., system_build_version: _Optional[str] = ..., hostname: _Optional[str] = ..., boot_time: _Optional[str] = ..., cpu: _Optional[_Union[CpuInventoryInfo, _Mapping]] = ..., memory_total: _Optional[int] = ..., disks: _Optional[_Iterable[_Union[_common_pb2.DiskPartition, _Mapping]]] = ..., system_profile: _Optional[_Union[_common_pb2.SystemProfile, _Mapping]] = ..., storage_total_bytes: _Optional[int] = ..., storage_free_bytes: _Optional[int] = ...) -> None: ...
 
 class MigSliceInfo(_message.Message):
     __slots__ = ("slice_uuid", "parent_gpu_uuid", "gpu_index", "gi_id", "ci_id", "profile", "memory_size_mib", "compute_slices")

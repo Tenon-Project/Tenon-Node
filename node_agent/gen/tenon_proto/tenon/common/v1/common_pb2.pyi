@@ -60,7 +60,7 @@ class DiskPartition(_message.Message):
     def __init__(self, device: _Optional[str] = ..., mount_point: _Optional[str] = ..., fs_type: _Optional[str] = ..., total: _Optional[int] = ..., used: _Optional[int] = ..., free: _Optional[int] = ...) -> None: ...
 
 class SystemProfile(_message.Message):
-    __slots__ = ("os_family", "product_name", "version", "build_version", "architecture", "system_role", "linux_id", "id_like", "version_id", "version_codename", "pretty_name", "init_system", "package_manager", "execution_identity", "elevated", "supports_sudo", "capabilities", "support_state", "reboot_required", "windows_update_api_supported", "windows_update_service_state", "windows_update_policy_state", "windows_update_wsus_managed", "id_like_list")
+    __slots__ = ("os_family", "product_name", "version", "build_version", "architecture", "system_role", "linux_id", "id_like", "version_id", "version_codename", "pretty_name", "init_system", "package_manager", "execution_identity", "elevated", "supports_sudo", "capabilities", "support_state", "reboot_required", "windows_update_api_supported", "windows_update_service_state", "windows_update_policy_state", "windows_update_wsus_managed", "id_like_list", "openwrt_target", "openwrt_arch", "kernel_vermagic")
     OS_FAMILY_FIELD_NUMBER: _ClassVar[int]
     PRODUCT_NAME_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -85,6 +85,9 @@ class SystemProfile(_message.Message):
     WINDOWS_UPDATE_POLICY_STATE_FIELD_NUMBER: _ClassVar[int]
     WINDOWS_UPDATE_WSUS_MANAGED_FIELD_NUMBER: _ClassVar[int]
     ID_LIKE_LIST_FIELD_NUMBER: _ClassVar[int]
+    OPENWRT_TARGET_FIELD_NUMBER: _ClassVar[int]
+    OPENWRT_ARCH_FIELD_NUMBER: _ClassVar[int]
+    KERNEL_VERMAGIC_FIELD_NUMBER: _ClassVar[int]
     os_family: str
     product_name: str
     version: str
@@ -109,7 +112,10 @@ class SystemProfile(_message.Message):
     windows_update_policy_state: str
     windows_update_wsus_managed: bool
     id_like_list: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, os_family: _Optional[str] = ..., product_name: _Optional[str] = ..., version: _Optional[str] = ..., build_version: _Optional[str] = ..., architecture: _Optional[str] = ..., system_role: _Optional[str] = ..., linux_id: _Optional[str] = ..., id_like: _Optional[str] = ..., version_id: _Optional[str] = ..., version_codename: _Optional[str] = ..., pretty_name: _Optional[str] = ..., init_system: _Optional[str] = ..., package_manager: _Optional[str] = ..., execution_identity: _Optional[str] = ..., elevated: _Optional[bool] = ..., supports_sudo: _Optional[bool] = ..., capabilities: _Optional[_Iterable[str]] = ..., support_state: _Optional[str] = ..., reboot_required: _Optional[bool] = ..., windows_update_api_supported: _Optional[bool] = ..., windows_update_service_state: _Optional[str] = ..., windows_update_policy_state: _Optional[str] = ..., windows_update_wsus_managed: _Optional[bool] = ..., id_like_list: _Optional[_Iterable[str]] = ...) -> None: ...
+    openwrt_target: str
+    openwrt_arch: str
+    kernel_vermagic: str
+    def __init__(self, os_family: _Optional[str] = ..., product_name: _Optional[str] = ..., version: _Optional[str] = ..., build_version: _Optional[str] = ..., architecture: _Optional[str] = ..., system_role: _Optional[str] = ..., linux_id: _Optional[str] = ..., id_like: _Optional[str] = ..., version_id: _Optional[str] = ..., version_codename: _Optional[str] = ..., pretty_name: _Optional[str] = ..., init_system: _Optional[str] = ..., package_manager: _Optional[str] = ..., execution_identity: _Optional[str] = ..., elevated: _Optional[bool] = ..., supports_sudo: _Optional[bool] = ..., capabilities: _Optional[_Iterable[str]] = ..., support_state: _Optional[str] = ..., reboot_required: _Optional[bool] = ..., windows_update_api_supported: _Optional[bool] = ..., windows_update_service_state: _Optional[str] = ..., windows_update_policy_state: _Optional[str] = ..., windows_update_wsus_managed: _Optional[bool] = ..., id_like_list: _Optional[_Iterable[str]] = ..., openwrt_target: _Optional[str] = ..., openwrt_arch: _Optional[str] = ..., kernel_vermagic: _Optional[str] = ...) -> None: ...
 
 class RegistryAuth(_message.Message):
     __slots__ = ("username", "password", "email", "serveraddress", "registry_url", "is_insecure")

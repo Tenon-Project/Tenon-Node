@@ -29,7 +29,7 @@ class ProtocolError(Exception):
 
 
 class SpoolFull(ProtocolError):
-    """Caller must wait for authenticated ACK or cancel; never discard data."""
+    """Caller must await ACK capacity or use an explicitly negotiated gap policy."""
 
 
 class Gap(ProtocolError):
@@ -84,6 +84,27 @@ class Frame:
             raise ProtocolError('invalid overlap')
         if self.raw_digest != digest(self.data):
             raise ProtocolError('invalid frame digest')
+
+
+@dataclass(frozen=True)
+class GapFrame:
+    identity: Execution
+    sequence: int
+    stream: str
+    stream_offset: int
+    gap_size: int
+    observed_from_ms: int
+    observed_to_ms: int
+
+    def validate(self, expected: Execution) -> None:
+        maximum = 2**53 - 1
+        if (self.identity != expected or self.stream not in STREAMS
+                or any(type(v) is not int or not 0 <= v <= maximum for v in
+                       (self.sequence, self.stream_offset, self.gap_size,
+                        self.observed_from_ms, self.observed_to_ms))
+                or self.gap_size <= 0 or self.stream_offset + self.gap_size > maximum
+                or not 0 < self.observed_from_ms <= self.observed_to_ms):
+            raise ProtocolError("invalid observed output gap")
 
 
 def canonical_wire(frame: Frame) -> bytes:
@@ -245,6 +266,17 @@ class DurableOutputSpool:
                     seq INTEGER PRIMARY KEY, stream TEXT NOT NULL,
                     stream_offset INTEGER NOT NULL, payload BLOB NOT NULL,
                     raw_digest TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS output_gaps (
+                    seq INTEGER PRIMARY KEY, stream TEXT NOT NULL, stream_offset INTEGER NOT NULL,
+                    gap_size INTEGER NOT NULL, observed_from_ms INTEGER NOT NULL,
+                    observed_to_ms INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS pending_output_gaps (
+                    stream TEXT PRIMARY KEY, stream_offset INTEGER NOT NULL, gap_size INTEGER NOT NULL,
+                    observed_from_ms INTEGER NOT NULL, observed_to_ms INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS output_gap_history (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), acked INTEGER NOT NULL);
+                INSERT OR IGNORE INTO output_gap_history VALUES (1,0);
+                INSERT OR IGNORE INTO pending_output_gaps VALUES ('stdout',0,0,0,0),('stderr',0,0,0,0);
             """)
             self.db.execute('INSERT OR IGNORE INTO meta VALUES (1,?,?,?,?,?,?,0,-1,0,0,0,0,?,?,0,0,0,0,?)',
                             (*identity.fields(),max_unacked,overlap_bytes,max_frames,b'',b'',CHAIN_SEED))
@@ -293,17 +325,117 @@ class DurableOutputSpool:
             self.db.execute('COMMIT')
             return result
         except BaseException:
-            self.db.execute('ROLLBACK')
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK')
             raise
+
+    def _pending_gaps(self):
+        return self.db.execute(
+            "SELECT stream,stream_offset,gap_size,observed_from_ms,observed_to_ms "
+            "FROM pending_output_gaps WHERE gap_size>0 ORDER BY observed_from_ms,stream"
+        ).fetchall()
+
+    def _promote_pending_gaps(self, *, force=False):
+        rows = self._pending_gaps()
+        if not rows:
+            return True
+        seq, ack, out, err, chain = self.db.execute(
+            "SELECT next_seq,ack_seq,stdout_offset,stderr_offset,chain_digest FROM meta"
+        ).fetchone()
+        if not force and seq - ack - 1 + len(rows) > self.max_frames:
+            return False
+        for stream, offset, size, first, last in rows:
+            item = GapFrame(self.identity,seq,stream,offset,size,first,last)
+            item.validate(self.identity)
+            if offset != (out if stream == "stdout" else err):
+                raise Gap("pending gap is not at the observed stream head")
+            self.db.execute("INSERT INTO output_gaps VALUES(?,?,?,?,?,?,0)",
+                            (seq,stream,offset,size,first,last))
+            if stream == "stdout":
+                out += size
+            else:
+                err += size
+            chain = digest(json.dumps(["gap",chain,stream,offset,size,first,last],
+                                      separators=(",",":")).encode("ascii"))
+            seq += 1
+            self.db.execute("UPDATE pending_output_gaps SET stream_offset=0,gap_size=0,"
+                            "observed_from_ms=0,observed_to_ms=0 WHERE stream=?", (stream,))
+        self.db.execute("UPDATE meta SET next_seq=?,stdout_offset=?,stderr_offset=?,chain_digest=?,"
+                        "capture_incomplete=1", (seq,out,err,chain))
+        return True
+
+    def _accumulate_gap(self, stream, size, observed_from_ms, observed_to_ms):
+        seq,out,err,closed = self.db.execute(
+            "SELECT next_seq,stdout_offset,stderr_offset,closed FROM meta").fetchone()
+        if closed:
+            raise ProtocolError("output capture already closed")
+        offset, previous, first, last = self.db.execute(
+            "SELECT stream_offset,gap_size,observed_from_ms,observed_to_ms "
+            "FROM pending_output_gaps WHERE stream=?", (stream,)).fetchone()
+        if not previous:
+            offset = out if stream == "stdout" else err
+            first, last = observed_from_ms, observed_to_ms
+        else:
+            first, last = min(first,observed_from_ms), max(last,observed_to_ms)
+        value = GapFrame(self.identity,seq,stream,offset,previous+size,first,last)
+        value.validate(self.identity)
+        self.db.execute("UPDATE pending_output_gaps SET stream_offset=?,gap_size=?,"
+                        "observed_from_ms=?,observed_to_ms=? WHERE stream=?",
+                        (offset,value.gap_size,first,last,stream))
+        self.db.execute("UPDATE meta SET capture_incomplete=1")
+
+    def append_or_gap(self, stream, data, observed_from_ms, observed_to_ms=None):
+        """Persist bytes or their exact observed loss in a bounded per-stream slot."""
+        if stream not in STREAMS or type(data) is not bytes or not 0 < len(data) <= MAX_FRAME_BYTES:
+            raise ProtocolError("invalid captured frame")
+        observed_to_ms = observed_from_ms if observed_to_ms is None else observed_to_ms
+        if (type(observed_from_ms) is not int or type(observed_to_ms) is not int
+                or not 0 < observed_from_ms <= observed_to_ms <= 2**53-1):
+            raise ProtocolError("invalid observation time")
+        def op():
+            seq,out,err,unacked,closed,ack,chain = self.db.execute(
+                "SELECT next_seq,stdout_offset,stderr_offset,unacked,closed,ack_seq,chain_digest FROM meta"
+            ).fetchone()
+            if closed:
+                raise ProtocolError("output capture already closed")
+            pending = self._pending_gaps()
+            if unacked + len(data) > self.max_unacked or seq - ack + len(pending) > self.max_frames:
+                self._accumulate_gap(stream,len(data),observed_from_ms,observed_to_ms)
+                return None
+            if pending:
+                if not self._promote_pending_gaps():
+                    self._accumulate_gap(stream,len(data),observed_from_ms,observed_to_ms)
+                    return None
+                seq,out,err,chain = self.db.execute(
+                    "SELECT next_seq,stdout_offset,stderr_offset,chain_digest FROM meta").fetchone()
+            offset = out if stream == "stdout" else err
+            self.db.execute("INSERT INTO frames(seq,stream,stream_offset,payload,raw_digest) VALUES(?,?,?,?,?)",
+                            (seq,stream,offset,self._encrypt(data,"frame",seq,stream,offset),digest(data)))
+            self.db.execute("UPDATE meta SET next_seq=?,stdout_offset=?,stderr_offset=?,unacked=?,chain_digest=?",
+                            (seq+1,out+(len(data) if stream=="stdout" else 0),
+                             err+(len(data) if stream=="stderr" else 0),unacked+len(data),
+                             chain_step(chain,stream,offset,data)))
+            return seq
+        try:
+            return self._transaction(op)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc,"sqlite_errorcode",None) != sqlite3.SQLITE_FULL:
+                raise
+            # The raw write has rolled back. Use only the pre-existing metadata
+            # slots, and propagate failure if even that update cannot persist.
+            self._transaction(lambda: self._accumulate_gap(stream,len(data),observed_from_ms,observed_to_ms))
+            return None
 
     def append(self, stream: str, data: bytes) -> int:
         if stream not in STREAMS or type(data) is not bytes or not 0 < len(data) <= MAX_FRAME_BYTES:
             raise ProtocolError('invalid captured frame')
         def op():
-            seq, out, err, unacked, closed, ack, chain = self.db.execute(
-                'SELECT next_seq,stdout_offset,stderr_offset,unacked,closed,ack_seq,chain_digest FROM meta').fetchone()
+            seq, out, err, unacked, closed, ack, chain, incomplete = self.db.execute(
+                'SELECT next_seq,stdout_offset,stderr_offset,unacked,closed,ack_seq,chain_digest,capture_incomplete FROM meta').fetchone()
             if closed:
                 raise ProtocolError('output capture already closed')
+            if incomplete and self._pending_gaps():
+                raise Gap('legacy append cannot cross pending output gap')
             if unacked+len(data)>self.max_unacked or seq-ack-1>=self.max_frames:
                 raise SpoolFull('durable spool full; pause producer until ACK')
             offset=out if stream=='stdout' else err
@@ -381,9 +513,17 @@ class DurableOutputSpool:
             out,err,ack,out_off,err_off = self.db.execute('SELECT stdout_tail,stderr_tail,ack_seq,stdout_ack,stderr_ack FROM meta').fetchone()
             tails={'stdout':self._decrypt(out,'tail','stdout',out_off),'stderr':self._decrypt(err,'tail','stderr',err_off)}
             result=[]; used=0
-            for seq,stream,offset,data,checksum in self.db.execute(
-                    'SELECT seq,stream,stream_offset,payload,raw_digest FROM frames WHERE seq>? ORDER BY seq LIMIT ?',
-                    (ack,frame_limit)):
+            for seq,stream,offset,data,checksum,size,first,last in self.db.execute(
+                    "SELECT seq,stream,stream_offset,payload,raw_digest,NULL,NULL,NULL FROM frames WHERE seq>? "
+                    "UNION ALL SELECT seq,stream,stream_offset,NULL,NULL,gap_size,observed_from_ms,observed_to_ms "
+                    "FROM output_gaps WHERE seq>? ORDER BY seq LIMIT ?", (ack,ack,frame_limit)):
+                if size is not None:
+                    if result:
+                        break
+                    item = GapFrame(self.identity,seq,stream,offset,size,first,last)
+                    item.validate(self.identity)
+                    result.append(item)
+                    break
                 data=self._decrypt(data,"frame",seq,stream,offset)
                 if digest(data)!=checksum:
                     raise ProtocolError("reliable output frame digest mismatch")
@@ -406,6 +546,27 @@ class DurableOutputSpool:
             self.db.execute('UPDATE frames SET sent=1 WHERE seq=?',(frame.sequence,))
         self._transaction(op)
 
+    def mark_batch_sent(self, frames):
+        def op():
+            for frame in frames:
+                frame.validate(self.identity)
+                if isinstance(frame,GapFrame):
+                    if len(frames) != 1:
+                        raise ProtocolError("a gap must be sent independently")
+                    updated = self.db.execute(
+                        "UPDATE output_gaps SET sent=1 WHERE seq=? AND stream=? AND stream_offset=? "
+                        "AND gap_size=? AND observed_from_ms=? AND observed_to_ms=?",
+                        (frame.sequence,frame.stream,frame.stream_offset,frame.gap_size,
+                         frame.observed_from_ms,frame.observed_to_ms))
+                else:
+                    updated = self.db.execute(
+                        'UPDATE frames SET sent=1 WHERE seq=? AND stream=? AND stream_offset=? AND raw_digest=?',
+                        (frame.sequence, frame.stream, frame.stream_offset, frame.raw_digest),
+                    )
+                if updated.rowcount != 1:
+                    raise ProtocolError('sent batch identity mismatch')
+        self._transaction(op)
+
     def acknowledge(self, authenticated_identity: Execution, through_seq: int) -> int:
         # authenticated_identity must come from the host-verified signed ACK,
         # not from an untrusted user payload.
@@ -420,22 +581,31 @@ class DurableOutputSpool:
                 raise ProtocolError('ACK beyond captured sequence')
             tails={'stdout':self._decrypt(out,'tail','stdout',out_off),'stderr':self._decrypt(err,'tail','stderr',err_off)}
             offsets={'stdout':out_off,'stderr':err_off}
-            rows=self.db.execute('SELECT seq,stream,stream_offset,payload,sent FROM frames WHERE seq>? AND seq<=? ORDER BY seq',
-                                 (ack,through_seq)).fetchall()
+            rows=self.db.execute(
+                "SELECT seq,stream,stream_offset,payload,sent,NULL FROM frames WHERE seq>? AND seq<=? "
+                "UNION ALL SELECT seq,stream,stream_offset,NULL,sent,gap_size FROM output_gaps "
+                "WHERE seq>? AND seq<=? ORDER BY seq", (ack,through_seq,ack,through_seq)).fetchall()
             if len(rows)!=through_seq-ack:
                 raise Gap('ACK missing durable frame')
             dropped=0
-            for expected,(seq,stream,offset,data,sent) in enumerate(rows,ack+1):
+            for expected,(seq,stream,offset,data,sent,gap_size) in enumerate(rows,ack+1):
                 if seq!=expected or sent!=1 or offsets[stream]!=offset:
                     raise ProtocolError('ACK skips an unsent or discontinuous frame')
+                if gap_size is not None:
+                    offsets[stream] += gap_size
+                    tails[stream] = b''
+                    self.db.execute("UPDATE output_gap_history SET acked=1")
+                    continue
                 data=self._decrypt(data,"frame",seq,stream,offset);dropped+=len(data)
                 offsets[stream]+=len(data)
                 tails[stream]=(tails[stream]+data)[-self.overlap_bytes:]
             self.db.execute('DELETE FROM frames WHERE seq<=?',(through_seq,))
+            self.db.execute('DELETE FROM output_gaps WHERE seq<=?',(through_seq,))
             self.db.execute('UPDATE meta SET ack_seq=?,stdout_ack=?,stderr_ack=?,stdout_tail=?,stderr_tail=?,unacked=?',
                             (through_seq,offsets['stdout'],offsets['stderr'],
                              self._encrypt(tails['stdout'],'tail','stdout',offsets['stdout']),
                              self._encrypt(tails['stderr'],'tail','stderr',offsets['stderr']),unacked-dropped))
+            self._promote_pending_gaps()
             return through_seq
         return self._transaction(op)
 
@@ -445,6 +615,7 @@ class DurableOutputSpool:
     def finish_capture(self, *, incomplete: bool=False) -> int:
         """Confirm pipe drainage, preserving explicit partial-capture outcome."""
         def op():
+            self._promote_pending_gaps(force=True)
             self.db.execute('UPDATE meta SET closed=1,capture_incomplete=MAX(capture_incomplete,?),capture_closed_at=CASE WHEN capture_closed_at=0 THEN ? ELSE capture_closed_at END',(int(incomplete),int(time.time())))
             return int(self.db.execute('SELECT next_seq-1 FROM meta').fetchone()[0])
         return self._transaction(op)
@@ -452,7 +623,8 @@ class DurableOutputSpool:
     def status(self):
         closed,ack,last,partial,closed_at=self.db.execute('SELECT closed,ack_seq,next_seq-1,capture_incomplete,capture_closed_at FROM meta').fetchone()
         return {"capture_closed":bool(closed),"ack_seq":int(ack),"final_seq":int(last),
-                "capture_incomplete":bool(partial), "capture_closed_at":int(closed_at), "logs_incomplete":bool(partial or (closed and ack!=last))}
+                "capture_incomplete":bool(partial), "capture_closed_at":int(closed_at), "logs_incomplete":bool(partial or (closed and ack!=last)),
+                "gap_acked":bool(self.db.execute("SELECT acked FROM output_gap_history").fetchone()[0])}
 
     def terminal_ready(self) -> bool:
         result=self.status()
@@ -690,13 +862,17 @@ class ReliableProcessOutput:
     """Event-driven host-owned sender; no periodic reading from process.
 
     The only timed operation is ACK retransmission for an outstanding frame.
-    A single frame is in flight per execution to preserve capture order and
+    A single ordered batch is in flight per execution to preserve capture order and
     bound gateway queue pressure. Producer backpressure awaits ACK; control
     RPCs must call acknowledge independently of the signed plugin worker lock.
     """
     def __init__(self, spool: DurableOutputSpool, root: Path, *, outbound_action: str, emit,
                  write_gate=None, write_lease=None):
         self.spool=spool;self.root=root;self.identity=spool.identity
+        self.emit_batch = None
+        self.batch_allowed = None
+        self.gap_allowed = None
+        self.capture_gap_enabled = False
         self.action=outbound_action;self.emit=emit;self.write_gate=write_gate or (lambda:None)
         self.write_lease=write_lease or contextlib.nullcontext
         self._lock=asyncio.Lock()
@@ -710,7 +886,7 @@ class ReliableProcessOutput:
 
     @classmethod
     async def open(cls, host_state_root: Path, identity: Execution, *, outbound_action: str, emit,
-                   max_unacked=_DEFAULT_MAX_UNACKED, overlap_bytes=MAX_OVERLAP_BYTES, write_gate=None, write_lease=None,start_delivery=True):
+                   max_unacked=_DEFAULT_MAX_UNACKED, overlap_bytes=MAX_OVERLAP_BYTES, write_gate=None, write_lease=None,start_delivery=True,emit_batch=None,batch_allowed=None,gap_allowed=None,capture_gap_enabled=False):
         if not all(type(x) is str and x and len(x)<=128 for x in identity.fields()):
             raise ProtocolError('invalid execution binding')
         if outbound_action!=f'plugin:{identity.owner}:output_frame':
@@ -756,6 +932,10 @@ class ReliableProcessOutput:
                 await cls._io(result[0][0].close_db)
             raise
         obj=cls(spool,leaf,outbound_action=outbound_action,emit=emit,write_gate=write_gate,write_lease=write_lease)
+        obj.emit_batch = emit_batch
+        obj.batch_allowed = batch_allowed
+        obj.gap_allowed = gap_allowed
+        obj.capture_gap_enabled = capture_gap_enabled
         if start_delivery:
             obj.start_delivery()
         return obj
@@ -801,7 +981,7 @@ class ReliableProcessOutput:
         self._check();return self._checkpoint
 
     def status(self):
-        return dict(self._status)
+        return {k:v for k,v in self._status.items() if k != 'gap_acked'}
 
     async def append(self, stream: str, data: bytes, *, capacity_wait_seconds: float=60) -> int:
         """Wait boundedly for ACK capacity, never cancel an in-flight durable write."""
@@ -830,6 +1010,19 @@ class ReliableProcessOutput:
                     self._status=await self._io(self.spool.status)
                     self._notify()
                     return result
+
+    async def append_observed(self, stream: str, data: bytes, observed_from_ms: int, observed_to_ms=None):
+        if not self.capture_gap_enabled:
+            return await self.append(stream,data)
+        self._check()
+        async with self._condition:
+            if self._stopped:
+                raise ProtocolError("reliable output delivery stopped")
+            result = await self._write_io(self.spool.append_or_gap, stream,data,observed_from_ms,observed_to_ms)
+            self._checkpoint = await self._io(self.spool.capture_checkpoint)
+            self._status = await self._io(self.spool.status)
+            self._notify()
+            return result
 
     async def append_many(self, items: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...], *, capacity_wait_seconds: float=60) -> list[int]:
         """Coalesce and persist a batch of frames in one durable transaction."""
@@ -869,14 +1062,82 @@ class ReliableProcessOutput:
             self._notify()
             return ack
 
-    def _payload(self,frame: Frame) -> dict[str,object]:
-        return {"request_id":self.identity.handle,"job_id":self.identity.job,"phase":"launch",
+    def _payload(self,frame: Frame, *, explicit_prefix=False) -> dict[str,object]:
+        if isinstance(frame,GapFrame):
+            return {"request_id":self.identity.handle,"job_id":self.identity.job,
+                    "phase":"launch","seq":frame.sequence,"stream":frame.stream,
+                    "stream_offset":frame.stream_offset,"record_type":"gap",
+                    "gap_size":frame.gap_size,"observed_from_ms":frame.observed_from_ms,
+                    "observed_to_ms":frame.observed_to_ms}
+        return {**({"prefix_length":len(frame.overlap)} if explicit_prefix else {}),
+                "request_id":self.identity.handle,"job_id":self.identity.job,"phase":"launch",
                 "seq":frame.sequence,"stream":frame.stream,"stream_offset":frame.stream_offset,
                 "bytes_b64":base64.b64encode(frame.data).decode("ascii"),
                 "tail_digest":digest((frame.overlap + frame.data)[-MAX_OVERLAP_BYTES:]),
                 "raw_digest":frame.raw_digest,"overlap_digest":digest(frame.overlap)}
 
+    async def _batch_delivery_loop(self):
+        delay = _RETRY_MIN_SECONDS
+        while not self._stopped:
+            if self.batch_allowed is not None and not self.batch_allowed(self.identity.job, self.identity.handle):
+                return True
+            async with self._condition:
+                frames = await self._io(self.spool.replay, frame_limit=8, byte_limit=8 * (MAX_FRAME_BYTES + MAX_OVERLAP_BYTES))
+                if not frames:
+                    if await self._io(self.spool.terminal_ready):
+                        self._notify()
+                        return
+                    await self._condition.wait()
+                    continue
+                if isinstance(frames[0],GapFrame) or self._status["gap_acked"]:
+                    if self.gap_allowed is None or not self.gap_allowed(self.identity.job,self.identity.handle):
+                        try:
+                            await asyncio.wait_for(self._condition.wait(),timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                elif len(frames) < 8 and not self._status["capture_closed"]:
+                    try:
+                        await asyncio.wait_for(self._condition.wait_for(
+                            lambda: self._stopped or self._status["capture_closed"]
+                            or self._status["final_seq"] >= frames[0].sequence + 7
+                        ), timeout=0.02)
+                    except asyncio.TimeoutError:
+                        pass
+                    frames = await self._io(self.spool.replay, frame_limit=8, byte_limit=8 * (MAX_FRAME_BYTES + MAX_OVERLAP_BYTES))
+                if self._stopped or not frames:
+                    continue
+                if (isinstance(frames[0],GapFrame) or self._status["gap_acked"]) and (self.gap_allowed is None or
+                        not self.gap_allowed(self.identity.job,self.identity.handle)):
+                    continue
+                await self._io(self.write_gate)
+                await self._write_io(self.spool.mark_batch_sent, frames)
+            try:
+                prefix = bool(self.gap_allowed is not None and self.gap_allowed(self.identity.job,self.identity.handle))
+                await asyncio.wait_for(self.emit_batch(self.action, [self._payload(f, explicit_prefix=prefix) for f in frames]), timeout=10)
+                delay = _RETRY_MIN_SECONDS
+                timeout = _ACK_RETRY_MIN_SECONDS
+            except Exception as exc:
+                logging.getLogger(__name__).warning("output batch deferred: %s", type(exc).__name__)
+                timeout = delay
+                delay = min(delay * 2, _RETRY_MAX_SECONDS)
+            async with self._condition:
+                try:
+                    await asyncio.wait_for(self._condition.wait_for(
+                        lambda: self._stopped or self._status["ack_seq"] >= frames[-1].sequence
+                    ), timeout=timeout)
+                except asyncio.TimeoutError:
+                    continue
+
     async def _delivery_loop(self):
+        while not self._stopped:
+            eligible = self.emit_batch is not None and (self.batch_allowed is None or
+                         self.batch_allowed(self.identity.job,self.identity.handle))
+            switched = await (self._batch_delivery_loop() if eligible else self._single_delivery_loop())
+            if not switched:
+                return
+
+    async def _single_delivery_loop(self):
         transport_delay=_RETRY_MIN_SECONDS
         ack_delay=_ACK_RETRY_MIN_SECONDS
         head_seq=None
@@ -884,6 +1145,8 @@ class ReliableProcessOutput:
         retry_at=0.0
         loop=asyncio.get_running_loop()
         while not self._stopped:
+            if self.emit_batch is not None and self.batch_allowed is not None and self.batch_allowed(self.identity.job,self.identity.handle):
+                return True
             async with self._condition:
                 frames=await self._io(self.spool.replay,frame_limit=_WINDOW_FRAMES)
                 ready=await self._io(self.spool.terminal_ready)
@@ -895,6 +1158,12 @@ class ReliableProcessOutput:
                     retry_at=0.0
                     generation=self._generation
                     await self._condition.wait_for(lambda: self._stopped or self._generation!=generation)
+                    continue
+                if isinstance(frames[0],GapFrame) or self._status["gap_acked"]:
+                    try:
+                        await asyncio.wait_for(self._condition.wait(),timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 first_seq=frames[0].sequence
                 now=loop.time()
@@ -973,17 +1242,17 @@ class ReliableProcessOutput:
                 result=await self._io(self.spool.status)
                 self._status=result
                 if self._stopped or await self._io(self.spool.terminal_ready):
-                    return result
+                    return self.status()
                 remain=until-asyncio.get_running_loop().time()
                 if remain<=0:
-                    return result
+                    return self.status()
                 generation=self._generation
                 try:
                     await asyncio.wait_for(self._condition.wait_for(
                         lambda: self._stopped or self._generation!=generation),timeout=remain)
                 except asyncio.TimeoutError:
                     self._status=await self._io(self.spool.status)
-                    return dict(self._status)
+                    return self.status()
 
     async def stop_delivery(self):
         async with self._condition:

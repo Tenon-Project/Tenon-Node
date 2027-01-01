@@ -26,6 +26,7 @@ from node_agent.gen.tenon_proto.tenon.node.v1.node_control_grpc import NodeLifec
 from node_agent.gen.tenon_proto.tenon.node.v1.plugin_grpc import PluginServiceStub
 from node_agent.gen.tenon_proto.tenon.node.v1.process_grpc import ProcessServiceStub
 from node_agent.gen.tenon_proto.tenon.node.v1.service_proxy_grpc import ServiceProxyStub
+from node_agent.gen.tenon_proto.tenon.node.v1.stdio_grpc import StdioServiceStub
 from node_agent.gen.tenon_proto.tenon.node.v1.storage_grpc import StorageServiceStub
 from node_agent.gen.tenon_proto.tenon.node.v1.system_management_grpc import SystemManagementServiceStub
 from node_agent.gen.tenon_proto.tenon.node.v1.system_operation_grpc import SystemOperationServiceStub
@@ -49,6 +50,8 @@ SERVICE_STUBS: MappingProxyType[str, type[Any]] = MappingProxyType({
     "tenon.node.v1.ProcessService": ProcessServiceStub,
     "ServiceProxy": ServiceProxyStub,
     "tenon.node.v1.ServiceProxy": ServiceProxyStub,
+    "StdioService": StdioServiceStub,
+    "tenon.node.v1.StdioService": StdioServiceStub,
     "StorageService": StorageServiceStub,
     "tenon.node.v1.StorageService": StorageServiceStub,
     "SystemManagementService": SystemManagementServiceStub,

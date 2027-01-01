@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,26 @@ class GrpcOutboundBridge:
         self._node_uuid_getter = node_uuid_getter
         self._event_queue = event_queue or asyncio.Queue(maxsize=1024)
         self._stream_listeners: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
+        self.output_batch_session: str | None = None
+        self.output_conn_epoch: str | None = None
+        self._output_batch_events: dict[str, str] = {}
+
+    def set_output_batch_session(self, session: str | None, *, conn_epoch: str | None = None) -> None:
+        self.output_batch_session = session
+        self.output_conn_epoch = conn_epoch if session else None
+        self._output_batch_events.clear()
+
+    @staticmethod
+    def _is_output_batch(event: async_events_pb2.AsyncNodeEvent) -> bool:
+        return (event.HasField("plugin_node_action") and
+                re.fullmatch(r"plugin:[a-zA-Z0-9_.-]+:output_batch",
+                             event.plugin_node_action.action) is not None)
+
+    def accept_output_batch_event(self, event: async_events_pb2.AsyncNodeEvent) -> bool:
+        if not self._is_output_batch(event):
+            return True
+        epoch = self._output_batch_events.pop(event.event_id, None)
+        return bool(epoch and epoch == self.output_batch_session)
 
     def register_stream_listener(
         self,
@@ -113,6 +134,10 @@ class GrpcOutboundBridge:
     def queue(self) -> asyncio.Queue[async_events_pb2.AsyncNodeEvent]:
         return self._event_queue
 
+    def current_node_uuid(self) -> str:
+        """返回当前节点绑定的唯一 UUID 标识。"""
+        return str(self._node_uuid_getter() or "")
+
     def _base_event(self) -> async_events_pb2.AsyncNodeEvent:
         return async_events_pb2.AsyncNodeEvent(
             node_uuid=self._node_uuid_getter(),
@@ -127,16 +152,22 @@ class GrpcOutboundBridge:
             event.event_id = uuid.uuid4().hex
         if not event.timestamp_ms:
             event.timestamp_ms = int(time.time() * 1000)
+        if self._is_output_batch(event):
+            if not self.output_batch_session:
+                return
+            self._output_batch_events[event.event_id] = self.output_batch_session
         try:
             self._event_queue.put_nowait(event)
         except asyncio.QueueFull:
             try:
-                self._event_queue.get_nowait()
+                dropped = self._event_queue.get_nowait()
+                self._output_batch_events.pop(dropped.event_id, None)
             except asyncio.QueueEmpty:
                 pass
             try:
                 self._event_queue.put_nowait(event)
             except asyncio.QueueFull:
+                self._output_batch_events.pop(event.event_id, None)
                 logger.warning("GrpcOutboundBridge event queue saturated; dropping oldest event")
 
     async def send_json(self, payload: dict[str, Any]) -> None:
@@ -578,6 +609,14 @@ class RpcNodeContext:
         cfg = self.config_getter() or {}
         safe = cfg.get("safe")
         return safe if isinstance(safe, dict) else {}
+
+    def node_uuid(self) -> str:
+        """返回当前节点的规范化 UUID（优先读取配置 base.uuid，回退到出站桥绑定标识）。"""
+        cfg = self.config_getter() or {}
+        base = cfg.get("base")
+        if isinstance(base, dict) and base.get("uuid"):
+            return str(base["uuid"])
+        return self.outbound.current_node_uuid()
 
     def data_root(self) -> Path:
         if self.data_root_getter is not None:

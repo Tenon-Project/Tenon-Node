@@ -28,12 +28,13 @@ VERSION=""
 STATE_FILE=""
 GATEWAY_ENDPOINT=""
 BOOTSTRAP_TOKEN=""
+PREFLIGHT_ONLY=0
 
 log() { printf '[upgrade] %s\n' "$*" >&2; }
 # Only fixed, user-safe phase messages are sent back to the Panel. Shell/curl/pip
 # stderr is intentionally not captured: it can contain credentials or signed URLs.
 progress() { log "$2"; _write_state "running" "$2" "$1"; }
-die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; _write_state "failed" "$*"; exit 1; }
+die() { printf '[upgrade][ERROR] %s\n' "$*" >&2; if declare -F _write_state >/dev/null; then _write_state "failed" "$*"; fi; exit 1; }
 
 # ---- 网络重试参数（可用环境变量调整特殊网络环境，非法值回落默认） ----
 DOWNLOAD_MAX_ATTEMPTS="${TENON_DOWNLOAD_MAX_ATTEMPTS:-5}"
@@ -111,6 +112,7 @@ Usage: upgrade.sh [options]
   --service-name NAME          服务名（默认 node-client）
   --gateway-endpoint HOST:PORT 升级时写入/更新 Go 网关 mTLS gRPC 地址（可选）
   --bootstrap-token TOKEN      升级时写入一次性 PKI bootstrap_token（可选）
+  --preflight-only             仅校验候选源码、现有策略及备份容量，不改现有服务
 EOF
 }
 
@@ -130,6 +132,7 @@ while [[ $# -gt 0 ]]; do
     --service-name) SERVICE_NAME="${2:-}"; shift 2 ;;
     --gateway-endpoint) GATEWAY_ENDPOINT="${2:-}"; shift 2 ;;
     --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
+    --preflight-only) PREFLIGHT_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unsupported argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -138,7 +141,9 @@ done
 [[ -n "$INSTALL_DIR" && -n "$SOURCE_URL" && -n "$SOURCE_SHA256" ]] || { usage >&2; exit 2; }
 [[ -n "$REQUIREMENTS_URL" && -n "$REQUIREMENTS_SHA256" ]] || { usage >&2; exit 2; }
 [[ "$REQUEST_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || { printf 'request_id 非法\n' >&2; exit 2; }
+INSTALL_DIR="${INSTALL_DIR%/}"
 [[ -z "$VENV_DIR" ]] && VENV_DIR="${INSTALL_DIR}/venv"
+VENV_DIR="${VENV_DIR%/}"
 [[ -z "$STATE_FILE" ]] && STATE_FILE="${INSTALL_DIR}/data/upgrade.state"
 VENV_PYTHON="${VENV_DIR}/bin/python"
 [[ -x "$VENV_PYTHON" || -x "${VENV_DIR}/bin/python3" ]] || die "venv python 不存在: $VENV_DIR"
@@ -162,6 +167,7 @@ verify_sha256() {
 
 _write_state() {
   local status="$1" message="$2" percent="${3:-0}"
+  [[ "$PREFLIGHT_ONLY" == 1 ]] && return 0
   [[ "$status" == "completed" ]] && percent=100
   local escaped_message escaped_version temp_file
   escaped_message="${message//$'\n'/ }"
@@ -197,6 +203,121 @@ replace_source_tree() {
   done
 }
 
+# A protected target must carry its own validation entrypoint. Execute only
+# from the digest-verified staging tree, never the current agent's parser.
+preflight_candidate() {
+  local candidate="$1"
+  if [[ -f "$candidate/node_agent/plugins/identity_policy.py" || -f "$candidate/scripts/managed_identity_preflight.py" ]]; then
+    [[ -f "$candidate/scripts/managed_identity_preflight.py" ]] || return 1
+    "$VENV_PYTHON" -I -B "$candidate/scripts/managed_identity_preflight.py" \
+      --config "$INSTALL_DIR/config.toml" --release-sha256 "$SOURCE_SHA256"
+  fi
+}
+
+# Refuse mounted or aliased release-managed targets. Runtime data, logs,
+# plugin state and their mounts are not part of the backup or rollback.
+check_upgrade_targets() {
+  local guard_python
+  guard_python="$(command -v python3 || true)"
+  [[ -x "$guard_python" ]] || guard_python="$VENV_PYTHON"
+  "$guard_python" -I -B - "$INSTALL_DIR" "$VENV_DIR" "${1:-check}" <<'PY_TARGETS'
+import os, re, stat, sys
+from pathlib import Path
+install, venv = map(Path, sys.argv[1:3])
+mode = sys.argv[3]
+if not install.is_absolute() or not venv.is_absolute() or not install.is_dir():
+    raise SystemExit(1)
+entries = [install / name for name in ("node_agent", "utils", "scripts", "main.py", "VERSION", "requirements.txt", "config.toml")]
+targets = entries + [venv]
+resolved = [Path(os.path.realpath(path)) for path in targets]
+install_real = Path(os.path.realpath(install))
+venv_real = resolved[-1]
+if venv_real == install_real or venv_real in install_real.parents:
+    raise SystemExit(1)
+if any(venv_real == install_real/name or install_real/name in venv_real.parents for name in ("data","logs","plugins")):
+    raise SystemExit(1)
+if mode == "check" and not (venv/"pyvenv.cfg").is_file():
+    raise SystemExit(1)
+for index, path in enumerate(targets):
+    if path.is_symlink() or (path.exists() and not (path.is_dir() if index in (0,1,2,7) else path.is_file())):
+        raise SystemExit(1)
+for i, a in enumerate(resolved):
+    if a == Path("/") or any(a == b or a in b.parents or b in a.parents for b in resolved[i+1:]):
+        raise SystemExit(1)
+if sys.platform.startswith("linux"):
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        raise SystemExit(1)
+    for line in lines:
+        field = line.split()[4]
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1),8)), field))
+        if any(mount == path or path in mount.parents for path in resolved):
+            raise SystemExit(1)
+PY_TARGETS
+}
+
+backup_capacity_available() {
+  local backup="$1" entry required=0 used available
+  for entry in node_agent utils scripts main.py VERSION requirements.txt config.toml; do
+    if [[ -e "$INSTALL_DIR/$entry" ]]; then
+      used="$(du -sk -- "$INSTALL_DIR/$entry" | awk '{print $1}')" || return 1
+      [[ "$used" =~ ^[0-9]+$ ]] || return 1
+      required=$((required + used))
+    fi
+  done
+  used="$(du -sk -- "$VENV_DIR" | awk '{print $1}')" || return 1
+  [[ "$used" =~ ^[0-9]+$ ]] || return 1
+  required=$((required + used + 262144))
+  available="$(df -Pk -- "$(dirname "$backup")" | awk 'END {print $4}')" || return 1
+  [[ "$available" =~ ^[0-9]+$ && "$available" -ge "$required" ]]
+}
+
+backup_managed_paths() {
+  local backup="$1" entry
+  [[ ! -e "$backup" && ! -L "$backup" ]] || return 1
+  (umask 077; mkdir -m 700 "$backup" "$backup/source") || return 1
+  for entry in node_agent utils scripts main.py VERSION requirements.txt config.toml; do
+    if [[ -e "$INSTALL_DIR/$entry" ]]; then
+      cp -a -- "$INSTALL_DIR/$entry" "$backup/source/$entry" || return 1
+    fi
+  done
+  cp -a -- "$VENV_DIR" "$backup/venv" || return 1
+}
+
+restore_managed_path() {
+  local saved="$1" target="$2" failed="${2}.rollback.${REQUEST_ID}"
+  [[ ! -e "$failed" && ! -L "$failed" ]] || return 1
+  if [[ -e "$target" || -L "$target" ]]; then
+    mv -- "$target" "$failed" || return 1
+  fi
+  if [[ -e "$saved" ]]; then
+    if ! cp -a -- "$saved" "$target"; then
+      # Never erase either backup or failed tree, even if restoration fails.
+      local incomplete="${target}.restore-failed.${REQUEST_ID}"
+      if [[ -e "$target" && ! -e "$incomplete" && ! -L "$incomplete" ]]; then
+        mv -- "$target" "$incomplete" || return 1
+      fi
+      if [[ ! -e "$target" && -e "$failed" ]]; then
+        mv -- "$failed" "$target" || return 1
+      fi
+      return 1
+    fi
+  fi
+}
+
+restore_managed_paths() {
+  local backup="$1" mode="$2" entry failed=0
+  check_upgrade_targets restore || return 1
+  if [[ "$mode" == all ]]; then
+    for entry in node_agent utils scripts main.py VERSION requirements.txt config.toml; do
+      restore_managed_path "$backup/source/$entry" "$INSTALL_DIR/$entry" || failed=1
+    done
+  fi
+  restore_managed_path "$backup/venv" "$VENV_DIR" || failed=1
+  [[ "$failed" == 0 ]]
+}
+
 # ---- 主流程 ----
 main() {
   log "升级开始: $INSTALL_DIR"
@@ -224,6 +345,44 @@ main() {
     die "源码包包含不安全路径成员"
   fi
 
+  # 1.1 解包校验后的新源码到临时目录
+  progress 15 "解包新源码"
+  local staging="${tmp_dir}/staging"
+  mkdir -p "$staging"
+  if ! "$VENV_PYTHON" -I -B - "$src_archive" <<'PY_ARCHIVE'
+import pathlib, sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    seen = set()
+    for member in archive:
+        name = pathlib.PurePosixPath(member.name)
+        if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()) or name in seen:
+            raise SystemExit(1)
+        seen.add(name)
+PY_ARCHIVE
+  then
+    die "源码包成员不安全或格式非法"
+  fi
+  tar -xzf "$src_archive" -C "$staging" || die "源码包解包失败"
+  # 若解包后是单一顶层目录，提升其内容
+  local top
+  top="$(find "$staging" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+  local count
+  count="$(find "$staging" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  local content_root="$staging"
+  if [[ "$count" -eq 1 && -n "$top" ]]; then
+    content_root="$top"
+  fi
+
+  preflight_candidate "$content_root" || die "目标发行版受管身份策略前置校验失败"
+  check_upgrade_targets || die "升级路径包含挂载点、别名或不安全目标"
+  local backup="${INSTALL_DIR}.bak.${REQUEST_ID}"
+  [[ ! -e "$backup" && ! -L "$backup" ]] || die "本次升级备份已存在，保留并拒绝覆盖"
+  backup_capacity_available "$backup" || die "受管源码及虚拟环境备份空间不足"
+  if [[ "$PREFLIGHT_ONLY" == 1 ]]; then
+    log "前置校验通过；未修改现有服务"
+    return 0
+  fi
+
   # 2. 下载并校验 requirements
   progress 25 "下载 requirements"
   local req_file="${tmp_dir}/requirements.txt"
@@ -241,62 +400,42 @@ main() {
     tar -xzf "${wh_dir}/wheelhouse.tar.gz" -C "$wh_dir"
   fi
 
-  # 4. 备份当前安装目录（排除 venv 与 data，避免备份过大）
-  progress 45 "备份当前版本"
-  local backup="${INSTALL_DIR}.bak"
-  if [[ -d "$INSTALL_DIR" ]]; then
-    rm -rf "$backup"
-    cp -a "$INSTALL_DIR" "$backup"
-  fi
-
-  # 5. 解包新源码到临时目录
-  progress 55 "解包新源码"
-  local staging="${tmp_dir}/staging"
-  mkdir -p "$staging"
-  tar -xzf "$src_archive" -C "$staging"
-  # 若解包后是单一顶层目录，提升其内容
-  local top
-  top="$(find "$staging" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
-  local count
-  count="$(find "$staging" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
-  local content_root="$staging"
-  if [[ "$count" -eq 1 && -n "$top" ]]; then
-    content_root="$top"
-  fi
+  # 4. 仅备份此升级实际修改的文件和虚拟环境，不递归进入 data。
+  progress 45 "备份当前版本的受管源码与虚拟环境"
+  check_upgrade_targets || die "升级路径在备份前发生变化"
+  backup_capacity_available "$backup" || die "受管源码及虚拟环境备份空间不足"
+  backup_managed_paths "$backup" || die "创建独立升级备份失败；既有备份与数据保持原状"
 
   # 6. 更新依赖（在新源码就位前，用现有 venv pip install 新 requirements）
   progress 65 "更新依赖"
   if [[ -n "$wh_dir" ]]; then
     pip_install_with_retry --no-index --find-links "$wh_dir" -r "$req_file" || {
       log "依赖更新失败，回滚备份"
-      rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
-      mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
-      mv "$backup" "$INSTALL_DIR" 2>/dev/null || true
-      die "pip install 依赖失败"
+      restore_managed_paths "$backup" venv || die "依赖更新失败且虚拟环境恢复未完成，保留备份"
+      die "pip install 依赖失败，已恢复虚拟环境"
     }
   else
     pip_install_with_retry --index-url "$PIP_INDEX_URL" -r "$req_file" || {
       log "依赖更新失败，回滚备份"
-      rm -rf "${INSTALL_DIR}.rollback" 2>/dev/null || true
-      mv "$INSTALL_DIR" "${INSTALL_DIR}.rollback" 2>/dev/null || true
-      mv "$backup" "$INSTALL_DIR" 2>/dev/null || true
-      die "pip install 依赖失败"
+      restore_managed_paths "$backup" venv || die "依赖更新失败且虚拟环境恢复未完成，保留备份"
+      die "pip install 依赖失败，已恢复虚拟环境"
     }
   fi
 
   # 7. 仅替换源码文件，保留运行时目录及配置。
   progress 85 "替换源码文件"
-  replace_source_tree "$content_root" "$INSTALL_DIR" || die "替换源码文件失败，已保留升级备份"
-  if [[ -f "${INSTALL_DIR}/config.toml" ]]; then
-    chmod 0600 "${INSTALL_DIR}/config.toml"
+  if ! preflight_candidate "$content_root" || ! check_upgrade_targets; then
+    restore_managed_paths "$backup" venv || die "前置校验变化且虚拟环境恢复未完成"
+    die "策略或升级路径在依赖更新后变化，已恢复虚拟环境"
   fi
-  if [[ -d "${INSTALL_DIR}/data/pki" ]]; then
-    chmod 0700 "${INSTALL_DIR}/data/pki"
+  if ! replace_source_tree "$content_root" "$INSTALL_DIR"; then
+    restore_managed_paths "$backup" all || die "替换源码失败且恢复未完成，保留备份"
+    die "替换源码失败，已恢复受管源码与虚拟环境"
   fi
 
   # 若本次升级携带 mTLS gRPC 网关参数，安全写入 config.toml
   if [[ -f "${INSTALL_DIR}/config.toml" && ( -n "$GATEWAY_ENDPOINT" || -n "$BOOTSTRAP_TOKEN" ) ]]; then
-    TENON_CFG_PATH="${INSTALL_DIR}/config.toml" \
+    if ! TENON_CFG_PATH="${INSTALL_DIR}/config.toml" \
     TENON_GATEWAY_ENDPOINT="$GATEWAY_ENDPOINT" \
     TENON_BOOTSTRAP_TOKEN="$BOOTSTRAP_TOKEN" \
     "$VENV_PYTHON" - <<'PY'
@@ -329,7 +468,14 @@ if sec_match:
     raw = raw[:sec_match.start(1)] + body + raw[sec_match.end(1):]
 cfg_path.write_text(raw, encoding="utf-8")
 PY
-    chmod 0600 "${INSTALL_DIR}/config.toml"
+    then
+      restore_managed_paths "$backup" all || die "配置更新失败且恢复未完成，保留备份"
+      die "配置更新失败，已恢复受管源码与配置"
+    fi
+    chmod 0600 "${INSTALL_DIR}/config.toml" || {
+      restore_managed_paths "$backup" all || die "配置权限更新失败且恢复未完成，保留备份"
+      die "配置权限更新失败，已恢复受管源码与配置"
+    }
   fi
 
   _write_state "completed" "升级完成，即将重启服务"

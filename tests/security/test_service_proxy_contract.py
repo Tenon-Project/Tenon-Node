@@ -46,11 +46,8 @@ def _make_ctx(
     """构造隔离的测试用 RpcNodeContext。"""
     cfg = dict(safe_cfg or {})
     return RpcNodeContext(
-        node_uuid_getter=lambda: node_uuid,
+        config_getter=lambda: {"base": {"uuid": node_uuid}, "safe": cfg},
         token_getter=lambda: node_token,
-        safe_config_getter=lambda: cfg,
-        config_getter=lambda: {},
-        data_root_getter=lambda: "/tmp/tenon-node-test",
         outbound=GrpcOutboundBridge(lambda: node_uuid),
         executor_manager=BoundedExecutorManager(),
     )
@@ -413,5 +410,86 @@ async def test_protocol_violations_data_before_ready_oversized_frame_and_duplica
         assert reg.active_node_streams == 0
     finally:
         reset_rpc_context(tok)
+        server.close()
+        await server.wait_closed()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "reset", "cancel", "slow"])
+async def test_outbound_transport_termination_releases_registered_stream(mode: str) -> None:
+    """A full outbound queue must not pin Node/plugin stream slots on reset or cancellation."""
+    from node_agent.rpc.context import reset_rpc_context, set_rpc_context
+
+    ctx = _make_ctx()
+    reg = ServiceEndpointRegistry(max_streams_per_node=1, max_streams_per_plugin=1)
+    payload = b"x" * (MAX_DATA_FRAME_BYTES * 32)
+    async def upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    ref = str(uuid.uuid4())
+    reg.bind_endpoint(LocalEndpointAttestation(
+        endpoint_ref=ref, owner_plugin_id="test_plugin", service="preview",
+        instance_id="outbound-pump", generation=1, source="node_supervisor",
+        target_host="127.0.0.1", target_port=server.sockets[0].getsockname()[1],
+        prebound_fd=3,
+    ))
+    grant = mint_service_proxy_grant(ctx.token_getter(), node_uuid=ctx.node_uuid(),
+        request_id="req-outbound", route_id="route", route_version=1, policy_version=1,
+        endpoint_ref=ref, endpoint_generation=1)
+    open_frame = service_proxy_pb2.Frame(open=service_proxy_pb2.Open(
+        request_id="req-outbound", route_id="route", route_version=1, policy_version=1,
+        endpoint_ref=ref, endpoint_generation=1, grant=grant, method="GET", relative_uri="/"))
+
+    class Stream:
+        def __init__(self) -> None:
+            self.inbound: asyncio.Queue[service_proxy_pb2.Frame] = asyncio.Queue()
+            self.inbound.put_nowait(open_frame)
+            self.blocked = asyncio.Event()
+            self.received = bytearray()
+            self.finished = False
+
+        async def recv_message(self) -> service_proxy_pb2.Frame:
+            return await self.inbound.get()
+
+        async def send_message(self, frame: service_proxy_pb2.Frame) -> None:
+            kind = frame.WhichOneof("kind")
+            if kind == "data":
+                if mode in {"reset", "cancel"}:
+                    self.blocked.set()
+                    await asyncio.sleep(0.05)  # allow the queue and producer to fill
+                    if mode == "reset":
+                        raise ConnectionError("transport closed")
+                    await asyncio.Future()
+                elif mode == "slow":
+                    await asyncio.sleep(0.015)
+                self.received.extend(frame.data.payload)
+            elif kind == "half_close":
+                self.finished = True
+
+    token = set_rpc_context(ctx)
+    task = None
+    try:
+        stream = Stream()
+        task = asyncio.create_task(handle_service_proxy_open(stream, registry=reg))
+        if mode == "cancel":
+            await asyncio.wait_for(stream.blocked.wait(), timeout=1)
+            assert reg.active_node_streams == 1
+            stream.inbound.put_nowait(service_proxy_pb2.Frame(cancel=service_proxy_pb2.Cancel()))
+        await asyncio.wait_for(task, timeout=3)
+        if mode in {"success", "slow"}:
+            assert bytes(stream.received) == payload and stream.finished
+        assert reg.active_node_streams == 0
+        assert reg.active_plugin_streams("test_plugin") == 0
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        reset_rpc_context(token)
         server.close()
         await server.wait_closed()

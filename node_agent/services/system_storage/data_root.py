@@ -976,6 +976,43 @@ class QuotaGuard:
             }
         return {"allowed": True, "used_bytes": used, "quota_bytes": self._quota, "free_percent": round(free, 2)}
 
+    @property
+    def has_quota(self) -> bool:
+        """是否需要计量逻辑使用量。"""
+        return self._quota > 0
+
+    def check_admission(
+        self, additional_bytes: int, *, dedicated_bytes: int = 0,
+    ) -> dict[str, object]:
+        """校验写入准入；不限额时不计量整棵目录的逻辑体积。"""
+        if self.has_quota:
+            used = _tree_size(self._root) + dedicated_bytes
+            if used + additional_bytes > self._quota:
+                return {
+                    "allowed": False, "reason": "quota_exceeded",
+                    "used_bytes": used, "quota_bytes": self._quota,
+                    "additional_bytes": additional_bytes,
+                }
+        try:
+            usage = shutil.disk_usage(self._root)
+        except OSError:
+            return {"allowed": False, "reason": "disk_usage_unavailable"}
+        if usage.total <= 0:
+            return {"allowed": False, "reason": "disk_usage_unavailable"}
+        free = usage.free / usage.total * 100
+        if free < self._min_free_percent:
+            return {
+                "allowed": False, "reason": "low_disk_space",
+                "free_percent": round(free, 2),
+                "min_free_percent": self._min_free_percent,
+            }
+        if usage.free < additional_bytes:
+            return {
+                "allowed": False, "reason": "insufficient_disk_space",
+                "available_bytes": usage.free, "additional_bytes": additional_bytes,
+            }
+        return {"allowed": True, "free_percent": round(free, 2)}
+
 
 #: 迁移时必须跳过的东西：闸门/锁文件描述的是**旧根**的运行状态，
 #: 复制到新根会让新根带着一个"正在切根"的假锁。

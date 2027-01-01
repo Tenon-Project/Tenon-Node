@@ -173,11 +173,8 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
     DEFAULT_ENDPOINT_REGISTRY.clear_for_testing()
     safe_flags: dict[str, object] = {"service_proxy": True}
     ctx = RpcNodeContext(
-        node_uuid_getter=lambda: NODE_UUID,
+        config_getter=lambda: {"base": {"uuid": NODE_UUID}, "safe": safe_flags},
         token_getter=lambda: NODE_TOKEN,
-        safe_config_getter=lambda: safe_flags,
-        config_getter=lambda: {},
-        data_root_getter=lambda: "/tmp/tenon-node-it",
         outbound=GrpcOutboundBridge(lambda: NODE_UUID),
         executor_manager=BoundedExecutorManager(),
     )
@@ -251,6 +248,7 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
                     resp_body.extend(msg.data.payload)
                 elif msg.WhichOneof("kind") == "half_close":
                     break
+            await stream.end()
 
         assert float(observed["first_byte_at"]) >= ready_received_at - 0.05  # type: ignore[arg-type]
         up_headers = {k.lower(): v for k, v in dict(observed["headers"]).items()}  # type: ignore[arg-type]
@@ -283,6 +281,7 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
                     sse_chunks.append(bytes(f.data.payload))
                 elif f.WhichOneof("kind") == "half_close":
                     break
+            await stream.end()
         assert len(sse_chunks) >= 2
         assert b"tick-0" in b"".join(sse_chunks) and b"tick-2" in b"".join(sse_chunks)
 
@@ -329,7 +328,8 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
                     cancel=service_proxy_pb2.Cancel(
                         reason=service_proxy_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
                     )
-                )
+                ),
+                end=True,
             )
 
         # 4. 活动流运行期间调用 invalidate(instance_id, generation) 立即推送 Cancel 并释放配额
@@ -359,6 +359,7 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
                     seen_cancel = True
                     break
             assert seen_cancel is True
+            await stream.end()
 
         await asyncio.sleep(0.05)
         assert DEFAULT_ENDPOINT_REGISTRY.active_node_streams == 0
@@ -372,7 +373,7 @@ async def test_full_grpclib_http_large_upload_sse_websocket_and_revocation() -> 
             relative_uri="/ws",
         )
         async with stub.Open.open(metadata=dis_md) as stream:
-            await stream.send_message(dis_open)
+            await stream.send_message(dis_open, end=True)
             err_f = await asyncio.wait_for(stream.recv_message(), timeout=3.0)
             assert err_f.WhichOneof("kind") == "error"
             assert err_f.error.code == service_proxy_pb2.PROXY_ERROR_CODE_UNSUPPORTED_CAPABILITY

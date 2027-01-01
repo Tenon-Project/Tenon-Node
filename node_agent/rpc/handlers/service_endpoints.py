@@ -8,13 +8,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
+import hmac
 import ipaddress
+import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 
 from node_agent.gen.tenon_proto.tenon.node.v1 import service_proxy_pb2
@@ -603,6 +608,90 @@ def invalidate(instance_id: str, generation: int | None = None) -> int:
     return DEFAULT_ENDPOINT_REGISTRY.invalidate(instance_id, generation)
 
 
+def sync_granted_endpoints_from_panel(
+    *,
+    panel_internal_url: str,
+    node_uuid: str,
+    node_token: str,
+    registry: ServiceEndpointRegistry = DEFAULT_ENDPOINT_REGISTRY,
+    timeout_seconds: float = 2.0,
+) -> int:
+    """从面板内部可信端点同步已授权给本节点的管理员策略目标（仅同步 proof_kind=grant）。"""
+    base_url = str(panel_internal_url or "").strip().rstrip("/")
+    clean_uuid = str(node_uuid or "").strip().lower()
+    if not base_url or not clean_uuid or not node_token:
+        return 0
+
+    path = "/api/plugins/gateway/internal/endpoints/report"
+    ts_val = int(time.time())
+    canonical = f"GET:{path}:{clean_uuid}:{ts_val}"
+    sig = hmac.new(
+        node_token.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    query = urllib.parse.urlencode({"node_uuid": clean_uuid})
+    req = urllib.request.Request(
+        f"{base_url}{path}?{query}",
+        method="GET",
+        headers={
+            "X-Tenon-Node-Uuid": clean_uuid,
+            "X-Tenon-Node-Ts": str(ts_val),
+            "X-Tenon-Node-Sig": sig,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=max(0.5, float(timeout_seconds))) as resp:
+        raw_body = resp.read(2 * 1024 * 1024)
+    parsed = json.loads(raw_body.decode("utf-8"))
+    if not isinstance(parsed, Mapping):
+        return 0
+    data = parsed.get("data")
+    if not isinstance(data, Mapping):
+        return 0
+    endpoints = data.get("endpoints")
+    if not isinstance(endpoints, list):
+        return 0
+
+    synced = 0
+    for item in endpoints:
+        if not isinstance(item, Mapping):
+            continue
+        ep_id = str(item.get("id") or "").strip()
+        instance_id = str(item.get("instance_id") or "").strip()
+        gen = item.get("generation")
+        if not ep_id or not instance_id or type(gen) is not int:
+            continue
+        if bool(item.get("revoked")):
+            registry.invalidate(instance_id, gen)
+            continue
+        if str(item.get("proof_kind") or "") != "grant":
+            continue
+        raw_exp = item.get("expires_at")
+        exp_val = float(raw_exp) if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) else None
+        try:
+            registry.bind_endpoint(
+                LocalEndpointAttestation(
+                    endpoint_ref=ep_id,
+                    binding_ref=str(item.get("binding_ref") or ep_id),
+                    owner_plugin_id=str(item.get("owner_plugin_id") or ""),
+                    service=str(item.get("service") or ""),
+                    instance_id=instance_id,
+                    generation=gen,
+                    source="panel_granted_target",
+                    scheme=str(item.get("scheme") or "http"),
+                    target_host=str(item.get("target_host") or "127.0.0.1"),
+                    target_port=int(item["target_port"]) if type(item.get("target_port")) is int else 0,
+                    expires_at=exp_val,
+                )
+            )
+            synced += 1
+        except (PermissionError, ValueError):
+            continue
+    return synced
+
+
 __all__ = [
     "TRUSTED_ENDPOINT_SOURCES",
     "ALLOWED_SCHEMES",
@@ -619,4 +708,5 @@ __all__ = [
     "launch_managed_local_endpoint",
     "bind_endpoint",
     "invalidate",
+    "sync_granted_endpoints_from_panel",
 ]
