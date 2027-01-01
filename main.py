@@ -18,9 +18,9 @@ async def main():
 
 if __name__ == '__main__':
     logger.info("""
-前端：https://github.com/skyfsj/Tenon-UI
-后端：https://github.com/skyfsj/Tenon
-节点：https://github.com/skyfsj/Tenon-Node
+前端：https://github.com/Tenon-Project/Tenon-UI
+后端：https://github.com/Tenon-Project/Tenon
+节点：https://github.com/Tenon-Project/Tenon-Node
         """)
     initialize_storage()
     asyncio.run(main())
